@@ -142,7 +142,10 @@ jobs:
           src/features/update/__tests__/autoUpdateFork.test.ts
 
       - name: Test update downloader boundaries
-        run: cargo test --manifest-path client/src-tauri/Cargo.toml update_path_tests
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:GITHUB_WORKSPACE\client\src-tauri\transcribe-libs;$env:PATH"
+          cargo test --manifest-path client/src-tauri/Cargo.toml update_path_tests
 
       - name: Build NSIS installer
         working-directory: client
