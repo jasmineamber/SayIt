@@ -2,7 +2,12 @@
 
 import { getOfficialUpdateBaseUrl, getUpdateBaseUrl, isOfficialUpdateChannel } from '@/services/runtimeConfig'
 import { getClientRuntimeInfo } from '@/services/bridge'
-import { IS_MAC } from '@/lib/platform'
+import { IS_MAC, IS_WINDOWS } from '@/lib/platform'
+import {
+  FORK_UPDATE_MANIFEST_URL,
+  fetchForkReleaseManifest,
+  forkReleaseAssetUrl,
+} from './forkRelease'
 
 export interface VersionInfo {
   hasUpdate: boolean
@@ -15,6 +20,9 @@ export interface VersionInfo {
   error: string | null
   /** 实际取到 manifest 的地址。回落发生时它是官方地址，不等于服务器设置里那个。 */
   sourceUrl: string | null
+  source: 'server' | 'fork'
+  releaseTag: string | null
+  assetName: string | null
 }
 
 /**
@@ -50,6 +58,8 @@ export function compareVersions(current: string, latest: string): number {
  * 不该悄悄换成官方的答案）。
  */
 export async function checkVersionUpdate(currentVersion: string): Promise<VersionInfo> {
+  if (IS_WINDOWS) return fetchForkManifest(currentVersion)
+
   const configured = await fetchManifest(currentVersion, getUpdateBaseUrl())
   if (configured.latestVersion || isOfficialUpdateChannel()) return configured
 
@@ -97,6 +107,9 @@ async function fetchManifest(currentVersion: string, baseUrl: string): Promise<V
     sha512: null,
     error: null,
     sourceUrl: baseUrl,
+    source: 'server',
+    releaseTag: null,
+    assetName: null,
   }
 
   try {
@@ -131,4 +144,37 @@ async function fetchManifest(currentVersion: string, baseUrl: string): Promise<V
     base.error = String(err)
     return base
   }
+}
+
+/**
+ * Windows fork 构建只认自己的发布清单。这里刻意不回落到官网：官网安装包不含 fork 改动，
+ * 一次“帮助性”的回落就会把用户升级回另一条产品线。清单缺失或损坏必须表现为检查失败。
+ */
+async function fetchForkManifest(currentVersion: string): Promise<VersionInfo> {
+  const base: VersionInfo = {
+    hasUpdate: false,
+    currentVersion,
+    latestVersion: null,
+    downloadUrl: null,
+    releaseDate: null,
+    sha512: null,
+    error: null,
+    sourceUrl: FORK_UPDATE_MANIFEST_URL,
+    source: 'fork',
+    releaseTag: null,
+    assetName: null,
+  }
+
+  try {
+    const manifest = await fetchForkReleaseManifest()
+    base.latestVersion = manifest.version
+    base.sha512 = manifest.sha512
+    base.downloadUrl = forkReleaseAssetUrl(manifest.tag, manifest.asset)
+    base.releaseTag = manifest.tag
+    base.assetName = manifest.asset
+    base.hasUpdate = compareVersions(currentVersion, manifest.version) > 0
+  } catch (err) {
+    base.error = `Own update channel unavailable: ${String(err)}`
+  }
+  return base
 }

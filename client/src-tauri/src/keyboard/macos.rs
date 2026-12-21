@@ -244,7 +244,14 @@ fn press_member(state: &HookSharedState, member_index: usize, vk: u32) {
     if let Some(gen) = begin_ptt_press(&state.ptt_active_generation, &state.ptt_generation) {
         HOOK_ACTION_TX.with(|tx| {
             if let Some(sender) = tx.borrow().as_ref() {
-                if sender.send(HookAction::PttDown { vk, gen }).is_err() {
+                if sender
+                    .send(HookAction::PttDown {
+                        vk,
+                        gen,
+                        activation: None,
+                    })
+                    .is_err()
+                {
                     let _ = release_ptt_member(&state.ptt_pressed_mask, member_index);
                     state.ptt_consumed_down_mask.fetch_and(!member_bit, Ordering::SeqCst);
                     cancel_ptt_press_start(&state.ptt_active_generation, gen);
@@ -393,10 +400,14 @@ fn handle_tap_combo(vk: u32, is_kdown: bool, is_kup: bool, flags: CGEventFlags) 
         return true;
     }
     send_action(match action {
-        TapComboAction::HandsFree => HookAction::HfToggle { vk },
+        TapComboAction::HandsFree => HookAction::HfToggle { vk, activation: None },
         TapComboAction::AiToggle => HookAction::AiToggle { vk },
         TapComboAction::Preset(preset_id) => HookAction::PresetSwitch { preset_id },
-        TapComboAction::VoiceAction(event) => HookAction::VoiceAction { event, vk },
+        TapComboAction::VoiceAction(event) => HookAction::VoiceAction {
+            event,
+            vk,
+            activation: None,
+        },
     });
     true
 }
@@ -606,7 +617,10 @@ fn process_key(vk: u32, is_kdown: bool, is_kup: bool, is_modifier: bool, flags: 
             if is_kdown && !modifiers_block_down {
                 consumed = true;
                 if begin_hf_press(&state.hf_key_down) {
-                    send_action(HookAction::HfToggle { vk });
+                    send_action(HookAction::HfToggle {
+                        vk,
+                        activation: None,
+                    });
                 }
             }
             if is_kup && end_hf_press(&state.hf_key_down) {
@@ -676,7 +690,10 @@ unsafe fn handle_mouse_event(event_type: CGEventType, event: CGEventRef) -> bool
             if is_down {
                 consumed = true;
                 if begin_hf_press(&state.hf_key_down) {
-                    send_action(HookAction::HfToggle { vk });
+                    send_action(HookAction::HfToggle {
+                        vk,
+                        activation: None,
+                    });
                 }
             }
             if is_up && end_hf_press(&state.hf_key_down) {
@@ -798,9 +815,9 @@ mod tests {
 
         let actions: Vec<HookAction> = rx.try_iter().collect();
         assert_eq!(actions.len(), 3, "按下三次组合键，触发三次");
-        assert!(matches!(actions[0], HookAction::HfToggle { vk: 0x44 }));
+        assert!(matches!(actions[0], HookAction::HfToggle { vk: 0x44, .. }));
         assert!(matches!(&actions[1], HookAction::PresetSwitch { preset_id } if preset_id.as_str() == "email"));
-        assert!(matches!(actions[2], HookAction::HfToggle { vk: 0x44 }));
+        assert!(matches!(actions[2], HookAction::HfToggle { vk: 0x44, .. }));
 
         set_tap_combos(Vec::new());
         HOOK_ACTION_TX.with(|cell| *cell.borrow_mut() = None);

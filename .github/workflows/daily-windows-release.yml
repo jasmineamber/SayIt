@@ -1,0 +1,286 @@
+name: Daily upstream sync and Windows release
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Run mode
+        type: choice
+        default: normal
+        options:
+          - normal
+          - dry-run
+          - rebuild
+      version:
+        description: Upstream version for dry-run/rebuild, for example 0.2.8
+        type: string
+        required: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: daily-upstream-windows-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CL: /utf-8
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  prepare:
+    name: Sync upstream and select release
+    runs-on: ubuntu-latest
+    outputs:
+      has_release: ${{ steps.select.outputs.has_release }}
+      dry_run: ${{ steps.select.outputs.dry_run }}
+      version: ${{ steps.select.outputs.version }}
+      upstream_tag: ${{ steps.select.outputs.upstream_tag }}
+      own_tag: ${{ steps.select.outputs.own_tag }}
+      commit: ${{ steps.select.outputs.commit }}
+    steps:
+      - name: Check out the integration branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test release selection and manifest rules
+        run: python .github/scripts/test_fork_release.py
+
+      - name: Configure Git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Merge upstream and choose a release
+        id: select
+        env:
+          MODE: ${{ inputs.mode || 'normal' }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          python .github/scripts/fork_release.py prepare \
+            --mode "$MODE" \
+            --version "$REQUESTED_VERSION"
+
+  build:
+    name: Build and verify Windows package
+    needs: prepare
+    if: needs.prepare.outputs.has_release == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Check out the selected commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          choco install vulkan-sdk --yes --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "Chocolatey failed to install the Vulkan SDK (exit code $LASTEXITCODE)"
+          }
+
+          $sdk = Get-ChildItem -LiteralPath 'C:\VulkanSDK' -Directory |
+            Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          if (-not $sdk) {
+            throw 'Vulkan SDK installation directory was not found'
+          }
+
+          $bin = Join-Path $sdk.FullName 'Bin'
+          if (-not (Test-Path -LiteralPath (Join-Path $bin 'glslc.exe'))) {
+            throw "glslc.exe was not found in $bin"
+          }
+
+          "VULKAN_SDK=$($sdk.FullName)" >> $env:GITHUB_ENV
+          $bin >> $env:GITHUB_PATH
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client/src-tauri -> target
+          env-vars: VULKAN_SDK
+          cache-on-failure: true
+
+      - name: Install frontend dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Test update selection and validation
+        working-directory: client
+        run: >-
+          npm test --
+          src/features/update/__tests__/updateChecker.test.ts
+          src/features/update/__tests__/updateCheckerFork.test.ts
+          src/features/update/__tests__/forkRelease.test.ts
+          src/features/update/__tests__/autoUpdate.test.ts
+          src/features/update/__tests__/autoUpdateFork.test.ts
+
+      - name: Test update downloader boundaries
+        run: cargo test --manifest-path client/src-tauri/Cargo.toml update_path_tests
+
+      - name: Build NSIS installer
+        working-directory: client
+        run: npm run tauri build -- --bundles nsis
+
+      - name: Package installer and update manifest
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          OWN_TAG: ${{ needs.prepare.outputs.own_tag }}
+        run: |
+          $installer = "client/src-tauri/target/release/bundle/nsis/SayIt_${env:VERSION}_x64-setup.exe"
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "Expected installer was not produced: $installer"
+          }
+
+          $dist = Join-Path $env:RUNNER_TEMP 'release-package'
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          Copy-Item -LiteralPath $installer -Destination $dist
+
+          python .github/scripts/fork_release.py manifest `
+            --version $env:VERSION `
+            --tag $env:OWN_TAG `
+            --installer $installer `
+            --output (Join-Path $dist 'update.json')
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create update.json"
+          }
+
+          python .github/scripts/fork_release.py verify-assets `
+            --version $env:VERSION `
+            --tag $env:OWN_TAG `
+            --directory $dist
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to verify release assets"
+          }
+
+      - name: Upload release package
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-package
+          path: ${{ runner.temp }}/release-package/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.has_release == 'true' && needs.prepare.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out automation scripts
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download verified package
+        uses: actions/download-artifact@v4
+        with:
+          name: release-package
+          path: dist
+
+      - name: Recheck package before upload
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          OWN_TAG: ${{ needs.prepare.outputs.own_tag }}
+        run: |
+          python .github/scripts/fork_release.py verify-assets \
+            --version "$VERSION" \
+            --tag "$OWN_TAG" \
+            --directory dist
+
+      - name: Read upstream release title and notes
+        env:
+          UPSTREAM_TAG: ${{ needs.prepare.outputs.upstream_tag }}
+        run: |
+          gh api "repos/crosswk/SayIt/releases/tags/${UPSTREAM_TAG}" > upstream-release.json
+          python .github/scripts/fork_release.py release-notes \
+            --input upstream-release.json \
+            --upstream-tag "$UPSTREAM_TAG" \
+            --title-file title.txt \
+            --body-file notes.md
+
+      - name: Create or resume a draft release
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          OWN_TAG: ${{ needs.prepare.outputs.own_tag }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          installer="dist/SayIt_${VERSION}_x64-setup.exe"
+          if gh release view "$OWN_TAG" >/dev/null 2>&1; then
+            draft=$(gh release view "$OWN_TAG" --json isDraft --jq .isDraft)
+            if [ "$draft" != "true" ]; then
+              echo "Release $OWN_TAG is already public" >&2
+              exit 1
+            fi
+            gh release edit "$OWN_TAG" --title "$(cat title.txt)" --notes-file notes.md
+            gh release upload "$OWN_TAG" "$installer" dist/update.json --clobber
+          else
+            gh release create "$OWN_TAG" "$installer" dist/update.json \
+              --draft \
+              --target "$COMMIT" \
+              --title "$(cat title.txt)" \
+              --notes-file notes.md
+          fi
+
+          gh release view "$OWN_TAG" --json isDraft,assets > release.json
+          python .github/scripts/fork_release.py verify-release \
+            --release-json release.json \
+            --version "$VERSION" \
+            --tag "$OWN_TAG"
+
+      - name: Make the verified release public
+        env:
+          OWN_TAG: ${{ needs.prepare.outputs.own_tag }}
+        run: gh release edit "$OWN_TAG" --draft=false
+
+  channel:
+    name: Update Windows update channel
+    needs: [prepare, build, publish]
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Publish the highest complete release to update.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python .github/scripts/fork_release.py channel

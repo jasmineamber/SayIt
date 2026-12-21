@@ -78,6 +78,7 @@ import {
 } from './helpers'
 import { getLocale, t } from '@/i18n'
 import { describeProviderError } from '@/lib/errorMessages'
+import { isVoiceInputActivationBlocked } from '../appBlacklist'
 import { cleanActiveMicLabel, describeMicSource, micSourceChanged } from './micSourceReminder'
 import {
   CONTEXT_SELECTION_EDIT_PROMPT,
@@ -167,6 +168,8 @@ interface ResetToIdleOptions {
 
 export class RecorderOrchestrator {
   private state: RecorderState = 'idle'
+  /** WebView 回退事件没有原生按键快照，异步检查期间收到 key-up/新按键时用它取消旧启动。 */
+  private activationRequestSeq = 0
   /** 本次录音的运行期数据（模块 6）。字段的复位时机与原来逐字段写时完全一致。 */
   private readonly run = new RunState()
   private onStateChange: ((s: RecorderState) => void) | null = null
@@ -576,8 +579,17 @@ export class RecorderOrchestrator {
         return
       }
       if (this.state === 'idle') {
-        addRuntimeEvent('info', 'ptt', 'event:down accepted -> startRecording', this.getPTTEventContext(payload))
-        void this.startRecording()
+        this.guardHotkeyStart(payload, () => {
+          if (this.state !== 'idle') {
+            addRuntimeEvent('info', 'ptt', 'event:down ignored', {
+              ...this.getPTTEventContext(payload),
+              ignoreReason: 'state_changed_during_activation_check',
+            })
+            return
+          }
+          addRuntimeEvent('info', 'ptt', 'event:down accepted -> startRecording', this.getPTTEventContext(payload))
+          void this.startRecording()
+        })
         return
       }
       addRuntimeEvent('info', 'ptt', 'event:down ignored', {
@@ -587,6 +599,7 @@ export class RecorderOrchestrator {
     })
 
     bridge.onPTTUp((payload) => {
+      this.activationRequestSeq += 1
       this.notePTTUp(payload)
       this.logPTTEvent('up', payload)
       if (this.pttSuppressed || this.handsFreeMode) {
@@ -622,8 +635,12 @@ export class RecorderOrchestrator {
         })
         return
       }
-      addRuntimeEvent('info', 'ptt', 'event:toggle accepted', this.getPTTEventContext(payload))
-      this.pttToggle(false)
+      const accept = () => {
+        addRuntimeEvent('info', 'ptt', 'event:toggle accepted', this.getPTTEventContext(payload))
+        this.pttToggle(false)
+      }
+      if (this.state === 'idle') this.guardHotkeyStart(payload, accept)
+      else accept()
     })
 
     bridge.onToggleHandsFree((payload) => {
@@ -635,8 +652,12 @@ export class RecorderOrchestrator {
         })
         return
       }
-      addRuntimeEvent('info', 'ptt', 'event:hands_free accepted', this.getPTTEventContext(payload))
-      this.pttToggle(true)
+      const accept = () => {
+        addRuntimeEvent('info', 'ptt', 'event:hands_free accepted', this.getPTTEventContext(payload))
+        this.pttToggle(true)
+      }
+      if (this.state === 'idle') this.guardHotkeyStart(payload, accept)
+      else accept()
     })
 
     // 语音翻译 / 随便问：和免提一样按一次开始、再按一次结束。设了快捷键就是开启；
@@ -651,8 +672,12 @@ export class RecorderOrchestrator {
         addRuntimeEvent('info', 'ptt', `event:${intent} ignored`, { ignoreReason: 'feature_disabled' })
         return
       }
-      addRuntimeEvent('info', 'ptt', `event:${intent} accepted`, this.getPTTEventContext(payload))
-      this.pttToggle(true, intent)
+      const accept = () => {
+        addRuntimeEvent('info', 'ptt', `event:${intent} accepted`, this.getPTTEventContext(payload))
+        this.pttToggle(true, intent)
+      }
+      if (this.state === 'idle') this.guardHotkeyStart(payload, accept)
+      else accept()
     }
     bridge.onToggleTranslate((payload) => onVoiceAction('translate', payload))
     bridge.onToggleAsk((payload) => onVoiceAction('ask', payload))
@@ -2290,6 +2315,48 @@ export class RecorderOrchestrator {
 
   private logPTTEvent(event: 'down' | 'up' | 'toggle' | 'hands_free', payload?: unknown) {
     addRuntimeEvent('info', 'ptt', `event:${event}`, this.getPTTEventContext(payload))
+  }
+
+  /**
+   * 原生事件在按键发生时已经带好判定；只有 WebView 键盘回退事件没有这个字段，
+   * 需要向 Rust 补问一次。补问是异步的，因此用序号保证 key-up 或下一次按键能取消
+   * 尚未完成的旧启动，不能在用户已经松手后补录。
+   */
+  private guardHotkeyStart(payload: unknown, accept: () => void) {
+    const request = ++this.activationRequestSeq
+    const event = (payload && typeof payload === 'object')
+      ? payload as PTTEventPayload
+      : {}
+    const reject = () => {
+      addRuntimeEvent('info', 'ptt', 'hotkey start ignored by app blacklist', {
+        ...this.getPTTEventContext(payload),
+        ignoreReason: 'app_blacklist',
+      })
+    }
+
+    if (typeof event.activationBlocked === 'boolean') {
+      if (event.activationBlocked) reject()
+      else accept()
+      return
+    }
+    if (event.source !== 'webview_fallback') {
+      accept()
+      return
+    }
+
+    void isVoiceInputActivationBlocked()
+      .then((blocked) => {
+        if (request !== this.activationRequestSeq) return
+        if (blocked) reject()
+        else accept()
+      })
+      .catch((error) => {
+        if (request !== this.activationRequestSeq) return
+        addRuntimeEvent('warn', 'ptt', 'App blacklist check failed; allowing hotkey start', {
+          error: String(error),
+        })
+        accept()
+      })
   }
 
   private notePTTDown(payload?: unknown) {

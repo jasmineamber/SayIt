@@ -21,11 +21,12 @@ import type { MicVolumeLevel } from './MicrophoneSection'
 import { ComboShortcutInput, PTTShortcutInput } from './ShortcutInputs'
 import { pttShortcutConflictsWithAccelerator } from '@/lib/shortcutKeys'
 import VoiceActionsSection from './VoiceActionsSection'
+import AppBlacklistSection from './AppBlacklistSection'
 import { voiceActionShortcutConflict } from '@/services/voiceActions/shortcutConflicts'
 import { t, type LanguagePreference, type TranslationKey } from '@/i18n'
 import { useT } from '@/i18n/useT'
 import { getLanguagePreference, switchLanguage } from '@/stores/language'
-import { IS_MAC } from '@/lib/platform'
+import { IS_MAC, IS_WINDOWS } from '@/lib/platform'
 import { MacPermissionsPanel } from '@/components/MacPermissionsPanel'
 
 /** 语言名一律用该语言自己的写法（English / 简体中文），不做翻译 —— 看不懂当前
@@ -317,6 +318,8 @@ export default function GeneralSettingsPage() {
             </div>
           </CardContent>
         </Card>
+
+        {IS_WINDOWS && <AppBlacklistSection />}
 
         {/* 麦克风排在「偏好设置」前面：它是录音链路的入口，选错设备什么都录不到；
             而下面那三个开关（提示音、静音外放、剪贴板保护）都是可选的锦上添花。 */}

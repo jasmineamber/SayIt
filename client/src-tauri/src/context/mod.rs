@@ -254,21 +254,21 @@ fn capture_context_with_text(reason: &str, include_text_context: bool) -> AppCon
     };
 
     unsafe {
-        let foreground = GetForegroundWindow();
-        if foreground.0 == std::ptr::null_mut() {
+        let Some(foreground) = crate::foreground_window::ForegroundWindowSnapshot::capture() else {
             if include_text_context {
                 ctx.text_context_diag = Some(text_diag("no_foreground", None, std::time::Instant::now()));
             }
             return ctx;
-        }
-        ctx.hwnd = format!("{}", foreground.0 as isize);
+        };
+        let foreground_hwnd = foreground.hwnd();
+        ctx.hwnd = format!("{}", foreground_hwnd.0 as isize);
 
-        let mut pid: u32 = 0;
-        let tid = GetWindowThreadProcessId(foreground, Some(&mut pid));
+        let pid = foreground.pid();
+        let tid = GetWindowThreadProcessId(foreground_hwnd, None);
         ctx.pid = pid;
         ctx.tid = tid;
-        ctx.window_title = read_window_text(foreground);
-        ctx.window_class = read_class_name(foreground);
+        ctx.window_title = read_window_text(foreground_hwnd);
+        ctx.window_class = read_class_name(foreground_hwnd);
         ctx.process_name = get_process_name(pid);
         ctx.exe_path = get_process_path(pid);
 

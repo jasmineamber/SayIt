@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "upstreamRepository": "crosswk/SayIt",
+  "forkRepository": "jasmineamber/SayIt",
+  "baselineReleaseId": 490961847,
+  "baselineTag": "v0.2.8"
+}

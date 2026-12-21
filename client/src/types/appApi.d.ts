@@ -167,6 +167,7 @@ export interface AppAPI {
   setAutoLaunch: (enable: boolean) => Promise<void>
   installDownloadedUpdate: (filePath: string, relaunch: boolean) => Promise<void>
   downloadUpdate: (url: string, sha512?: string | null) => Promise<string>
+  downloadForkUpdate: (tag: string, asset: string, sha512?: string | null) => Promise<string>
   verifyUpdatePackage: (filePath: string, sha512?: string | null) => Promise<boolean>
   setPTTLabConfig: (data: unknown) => void
   collectSettings: () => Promise<Record<string, unknown>>

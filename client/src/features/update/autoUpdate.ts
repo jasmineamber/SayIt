@@ -26,6 +26,8 @@ import * as bridge from '@/services/bridge'
 import { addRuntimeEvent } from '@/services/debugLog'
 import { getOfficialUpdateBaseUrl, getUpdateBaseUrl, isOfficialUpdateChannel } from '@/services/runtimeConfig'
 import { getState as getRecorderState } from '@/services/recorder'
+import { IS_WINDOWS } from '@/lib/platform'
+import { FORK_UPDATE_MANIFEST_URL } from './forkRelease'
 import { t } from '@/i18n'
 
 /** 已下载待安装的包。持久化到设置里，重启后仍然知道装过什么。 */
@@ -33,6 +35,8 @@ export interface PendingUpdate {
   version: string
   filePath: string
   sha512?: string | null
+  source?: 'server' | 'fork'
+  releaseTag?: string | null
 }
 
 const PENDING_UPDATE_KEY = 'pendingUpdate'
@@ -154,6 +158,12 @@ async function restorePending(current: string): Promise<PendingUpdate | null> {
   const raw = await getSetting<PendingUpdate | null>(PENDING_UPDATE_KEY, null).catch(() => null)
   if (!raw || !raw.filePath || !raw.version) return null
 
+  if (IS_WINDOWS && (raw.source !== 'fork' || !raw.releaseTag)) {
+    addRuntimeEvent('info', 'update', 'discarding a package that did not come from the own Windows channel')
+    await clearPending()
+    return null
+  }
+
   if (compareVersions(current, raw.version) <= 0) {
     addRuntimeEvent('info', 'update', 'discarding a pending package that is no longer newer', {
       pending: raw.version,
@@ -176,15 +186,29 @@ async function restorePending(current: string): Promise<PendingUpdate | null> {
 async function ensureDownloaded(info: VersionInfo): Promise<void> {
   const version = info.latestVersion
   if (!version || !info.downloadUrl) return
-  if (currentState.pending?.version === version) {
+  const sameSource = info.source !== 'fork'
+    || (currentState.pending?.source === 'fork' && currentState.pending.releaseTag === info.releaseTag)
+  if (currentState.pending?.version === version && sameSource) {
     addRuntimeEvent('info', 'update', 'package for this version is already on disk, not downloading again', { version })
     return
   }
 
   setState({ phase: 'downloading', error: null, downloadPercent: 0 })
   try {
-    const filePath = await bridge.downloadUpdate(info.downloadUrl, info.sha512)
-    await savePending({ version, filePath, sha512: info.sha512 })
+    let filePath: string
+    if (info.source === 'fork') {
+      if (!info.releaseTag || !info.assetName) throw new Error('Own update manifest is missing its release identity')
+      filePath = await bridge.downloadForkUpdate(info.releaseTag, info.assetName, info.sha512)
+    } else {
+      filePath = await bridge.downloadUpdate(info.downloadUrl, info.sha512)
+    }
+    await savePending({
+      version,
+      filePath,
+      sha512: info.sha512,
+      source: info.source,
+      releaseTag: info.releaseTag,
+    })
     addRuntimeEvent('info', 'update', `version ${version} downloaded and ready to install`)
   } catch (err) {
     // 下载失败不打扰用户：下一次周期检查会重试。
@@ -221,7 +245,7 @@ async function runCheckAndDownload(): Promise<void> {
       hasUpdate: info.hasUpdate,
       error: info.error,
       source: info.sourceUrl,
-      configured: getUpdateBaseUrl(),
+      configured: IS_WINDOWS ? FORK_UPDATE_MANIFEST_URL : getUpdateBaseUrl(),
     })
 
     if (!info.hasUpdate || !info.downloadUrl) return
@@ -260,15 +284,16 @@ export async function startUpdateService(): Promise<void> {
     // channel 也必须记：曾经排查过一次"新版没被检测到"，真相是包发到了 dev 通道而
     // 客户端查的是生产通道，而当时的日志里完全看不出查的是哪个地址，只能靠手动
     // curl 两个域名对比才发现（见 pitfalls #26）。
+    const updateChannel = IS_WINDOWS ? FORK_UPDATE_MANIFEST_URL : getUpdateBaseUrl()
     addRuntimeEvent(current ? 'info' : 'error', 'update', 'update service starting', {
       currentVersion: current ?? '(unreadable)',
-      channel: getUpdateBaseUrl(),
+      channel: updateChannel,
     })
 
     // 更新来源跟随服务器地址，被带到非官方地址时留一条痕迹。
     // 这不一定是错的（自建后端、或者故意指到测试服务器都会走到这里），但它是
     // "为什么没收到新版"最常见的原因，所以必须能从日志里一眼看到。
-    if (!isOfficialUpdateChannel()) {
+    if (!IS_WINDOWS && !isOfficialUpdateChannel()) {
       addRuntimeEvent('info', 'update', 'update source follows a custom server address, not the official channel', {
         channel: getUpdateBaseUrl(),
         official: getOfficialUpdateBaseUrl(),

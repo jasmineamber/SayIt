@@ -49,6 +49,7 @@ export interface PTTEventPayload {
   reason?: string
   pttSetting?: string
   timestamp?: number
+  activationBlocked?: boolean
 }
 
 /**

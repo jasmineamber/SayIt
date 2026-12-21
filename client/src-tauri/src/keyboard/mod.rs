@@ -688,6 +688,8 @@ struct PTTEvent {
     shift_key: bool,
     #[serde(rename = "metaKey")]
     meta_key: bool,
+    #[serde(rename = "activationBlocked")]
+    activation_blocked: bool,
 }
 
 /// Shared state between the hook callback and the main thread
@@ -735,9 +737,16 @@ struct HookSharedState {
 #[cfg(any(windows, target_os = "macos"))]
 #[allow(dead_code)]
 enum HookAction {
-    PttDown { vk: u32, gen: u64 },
+    PttDown {
+        vk: u32,
+        gen: u64,
+        activation: Option<crate::app_blacklist::ForegroundSnapshot>,
+    },
     PttUp { vk: u32, gen: u64, reason: &'static str },
-    HfToggle { vk: u32 },
+    HfToggle {
+        vk: u32,
+        activation: Option<crate::app_blacklist::ForegroundSnapshot>,
+    },
     AiToggle { vk: u32 },
     Escape { mode: u32, token: u64 },
     /// 悬浮窗卡片上的临时组合键（目前只有 Ctrl+C = 复制结果文本）。
@@ -750,7 +759,11 @@ enum HookAction {
     /// （见 keyboard/macos.rs 的 TAP_COMBOS）。Windows 上这类组合仍由 global_shortcut 处理。
     PresetSwitch { preset_id: String },
     /// 语音翻译 / 随便问。同 PresetSwitch，只有 mac 的 event tap 会发；event 是前端事件名。
-    VoiceAction { event: &'static str, vk: u32 },
+    VoiceAction {
+        event: &'static str,
+        vk: u32,
+        activation: Option<crate::app_blacklist::ForegroundSnapshot>,
+    },
 }
 
 const PTT_RELEASING_BIT: u64 = 1 << 63;
@@ -1126,6 +1139,7 @@ fn emit_ptt_release(state: &HookSharedState, vk: u32, gen: u64, reason: &'static
         ctrl_key,
         shift_key,
         meta_key,
+        activation_blocked: false,
     };
     let _ = state.app_handle.emit("ptt-up", &event);
 }
@@ -1257,6 +1271,7 @@ fn spawn_ptt_release_watchdog(
                         ctrl_key,
                         shift_key,
                         meta_key,
+                        activation_blocked: false,
                     };
                     let _ = state.app_handle.emit("ptt-timeout-warning", &warn_event);
                 }
@@ -1449,7 +1464,7 @@ fn spawn_dispatcher(
                             &format!("[RUST] [hook-diag] vk={} msg={} flags=0x{:X} scanCode=0x{:X}", vk, msg_name, flags, scan_code)
                         );
                     }
-                    HookAction::PttDown { vk, gen } => {
+                    HookAction::PttDown { vk, gen, activation } => {
                         let setting = &dispatch_state.ptt_setting;
                         crate::commands::system::write_log_line(
                             &format!("[RUST] [ptt] keydown vk={} setting={} gen={}", vk, setting, gen)
@@ -1466,6 +1481,11 @@ fn spawn_dispatcher(
                             ctrl_key,
                             shift_key,
                             meta_key,
+                            activation_blocked:
+                                crate::app_blacklist::snapshot_activation_blocked(
+                                    &dispatch_state.app_handle,
+                                    activation,
+                                ),
                         };
                         let _ = dispatch_state.app_handle.emit("ptt-down", &event);
                         spawn_ptt_release_watchdog(
@@ -1478,13 +1498,19 @@ fn spawn_dispatcher(
                     HookAction::PttUp { vk, gen, reason } => {
                         emit_ptt_release(&dispatch_state, vk, gen, reason);
                     }
-                    HookAction::HfToggle { vk } => {
+                    HookAction::HfToggle { vk, activation } => {
+                        let activation_blocked =
+                            crate::app_blacklist::snapshot_activation_blocked(
+                                &dispatch_state.app_handle,
+                                activation,
+                            );
                         crate::commands::system::write_log_line(
                             &format!("[RUST] [hf] toggle vk={} setting={}", vk, dispatch_state.hf_setting)
                         );
                         let _ = dispatch_state.app_handle.emit("toggle-hands-free", serde_json::json!({
                             "source": "rust_hook",
                             "vk": vk,
+                            "activationBlocked": activation_blocked,
                         }));
                     }
                     HookAction::AiToggle { vk } => {
@@ -1544,13 +1570,19 @@ fn spawn_dispatcher(
                             "presetId": preset_id,
                         }));
                     }
-                    HookAction::VoiceAction { event, vk } => {
+                    HookAction::VoiceAction { event, vk, activation } => {
+                        let activation_blocked =
+                            crate::app_blacklist::snapshot_activation_blocked(
+                                &dispatch_state.app_handle,
+                                activation,
+                            );
                         crate::commands::system::write_log_line(
                             &format!("[RUST] [voice-action] {} vk={} (event tap)", event, vk)
                         );
                         // 载荷与 commands/shortcuts.rs 里系统快捷键发的一致
                         let _ = dispatch_state.app_handle.emit(event, serde_json::json!({
                             "source": "event_tap",
+                            "activationBlocked": activation_blocked,
                         }));
                     }
                 }
@@ -2058,7 +2090,11 @@ unsafe extern "system" fn low_level_mouse_proc(
                         ) {
                             HOOK_ACTION_TX.with(|tx| {
                                 if let Some(sender) = tx.borrow().as_ref() {
-                                    if sender.send(HookAction::PttDown { vk, gen }).is_err() {
+                                    if sender.send(HookAction::PttDown {
+                                        vk,
+                                        gen,
+                                        activation: crate::app_blacklist::ForegroundSnapshot::capture(),
+                                    }).is_err() {
                                         let _ = release_ptt_member(
                                             &state.ptt_pressed_mask,
                                             member_index,
@@ -2094,7 +2130,10 @@ unsafe extern "system" fn low_level_mouse_proc(
                     if begin_hf_press(&state.hf_key_down) {
                         HOOK_ACTION_TX.with(|tx| {
                             if let Some(sender) = tx.borrow().as_ref() {
-                                if sender.send(HookAction::HfToggle { vk }).is_err() {
+                                if sender.send(HookAction::HfToggle {
+                                    vk,
+                                    activation: crate::app_blacklist::ForegroundSnapshot::capture(),
+                                }).is_err() {
                                     TRY_SEND_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
@@ -2455,7 +2494,11 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             ) {
                                 HOOK_ACTION_TX.with(|tx| {
                                     if let Some(sender) = tx.borrow().as_ref() {
-                                        if sender.send(HookAction::PttDown { vk, gen }).is_err() {
+                                        if sender.send(HookAction::PttDown {
+                                            vk,
+                                            gen,
+                                            activation: crate::app_blacklist::ForegroundSnapshot::capture(),
+                                        }).is_err() {
                                             let _ = release_ptt_member(
                                                 &state.ptt_pressed_mask,
                                                 member_index,
@@ -2518,7 +2561,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
                                             scan_code: kb_scan_code,
                                         });
                                     }
-                                    if sender.send(HookAction::HfToggle { vk }).is_err() {
+                                    if sender.send(HookAction::HfToggle {
+                                        vk,
+                                        activation: crate::app_blacklist::ForegroundSnapshot::capture(),
+                                    }).is_err() {
                                         TRY_SEND_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }

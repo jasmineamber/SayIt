@@ -75,9 +75,14 @@ pub fn register_all_global_shortcuts(app: &AppHandle, storage: &Storage) {
     } else if hf_is_combo {
         if let Err(e) = gs.on_shortcut(hf_key.as_str(), move |app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
+                let activation_blocked =
+                    crate::app_blacklist::current_activation_blocked(app);
                 let _ = app.emit(
                     "toggle-hands-free",
-                    serde_json::json!({ "source": "globalShortcut" }),
+                    serde_json::json!({
+                        "source": "globalShortcut",
+                        "activationBlocked": activation_blocked,
+                    }),
                 );
             }
         }) {
@@ -132,7 +137,12 @@ pub fn register_all_global_shortcuts(app: &AppHandle, storage: &Storage) {
         let accel_for_log = accel.clone();
         if let Err(e) = gs.on_shortcut(accel.as_str(), move |app, _shortcut, state| {
             if state.state == ShortcutState::Pressed {
-                let _ = app.emit(event, serde_json::json!({ "source": "globalShortcut" }));
+                let activation_blocked =
+                    crate::app_blacklist::current_activation_blocked(app);
+                let _ = app.emit(event, serde_json::json!({
+                    "source": "globalShortcut",
+                    "activationBlocked": activation_blocked,
+                }));
             }
         }) {
             log::warn!("Failed to register {} shortcut '{}': {}", event, accel_for_log, e);

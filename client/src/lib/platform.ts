@@ -7,3 +7,6 @@
  */
 export const IS_MAC: boolean =
   typeof navigator !== 'undefined' && /Macintosh|Mac OS X/i.test(navigator.userAgent || '')
+
+/** SayIt 的桌面端目前只有 Windows 与 macOS；测试环境按 Windows 行为运行。 */
+export const IS_WINDOWS: boolean = !IS_MAC

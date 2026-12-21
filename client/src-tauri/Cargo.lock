@@ -3811,6 +3811,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hostname",
+ "image",
  "libc",
  "log",
  "objc2",

@@ -374,6 +374,11 @@ export function downloadUpdate(url: string, sha512?: string | null) {
   return invoke<string>('download_update', { url, sha512: sha512 ?? null })
 }
 
+/** 下载自有 GitHub Release 的 Windows 安装包。地址由 Rust 根据固定仓库、标签和文件名生成。 */
+export function downloadForkUpdate(tag: string, asset: string, sha512?: string | null) {
+  return invoke<string>('download_fork_update', { tag, asset, sha512: sha512 ?? null })
+}
+
 /** 磁盘上那个安装包还能不能用（存在 + 哈希对得上）。用于启动时复用上次下载的包。 */
 export function verifyUpdatePackage(filePath: string, sha512?: string | null) {
   return invoke<boolean>('verify_update_package', { filePath, sha512: sha512 ?? null })

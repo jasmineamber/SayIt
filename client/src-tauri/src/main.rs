@@ -2,7 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod app_blacklist;
 mod error_protocol;
+mod foreground_window;
 mod locale;
 mod storage;
 mod window;
@@ -648,6 +650,7 @@ fn main() {
     let window_state = WindowState::new();
     let keyboard_hook = KeyboardHookManager::new();
     let context_detector = ContextDetector::new();
+    let app_blacklist = app_blacklist::AppBlacklistState::from_storage(&storage);
 
     tauri::Builder::default()
         // 单实例锁：必须作为第一个插件注册。第二次启动时不新开进程，
@@ -671,6 +674,7 @@ fn main() {
         .manage(window_state)
         .manage(keyboard_hook)
         .manage(context_detector)
+        .manage(app_blacklist)
         .manage(commands::update_notification::UpdateNotificationState::default())
         .setup(move |app| {
             // macOS：登录时要不要启动只由「登录时自动启动」决定，不让系统的「重新登录时重新打开窗口」
@@ -845,6 +849,7 @@ fn main() {
             commands::system::set_auto_launch,
             commands::system::install_downloaded_update,
             commands::system::download_update,
+            commands::system::download_fork_update,
             commands::system::verify_update_package,
             commands::update_notification::sync_update_notification,
             commands::update_notification::get_update_notification,
@@ -883,6 +888,11 @@ fn main() {
             commands::shortcuts::set_ptt_lab_config,
             commands::shortcuts::begin_shortcut_capture,
             commands::shortcuts::end_shortcut_capture,
+            // 应用黑名单
+            app_blacklist::get_voice_input_blacklist,
+            app_blacklist::list_blacklist_apps,
+            app_blacklist::save_voice_input_blacklist,
+            app_blacklist::is_voice_input_activation_blocked,
             // Export
             commands::export::save_text_export,
             commands::export::save_export_bundle,

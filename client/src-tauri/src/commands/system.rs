@@ -418,36 +418,51 @@ fn emit_update_progress(app: &AppHandle, downloaded: u64, total: u64, status: &s
     );
 }
 
-/// 下载更新安装包到临时目录，下载过程中通过 update-download-progress 事件上报真实字节进度。
-/// sha512（manifest 里的 Base64）必须有，落盘后校验，不通过直接删掉并报错。
-/// 下载地址必须与服务器设置或官方地址同源（net_policy::update_url_allowed）。
-#[tauri::command]
-pub async fn download_update(
-    app: AppHandle,
-    storage: State<'_, Storage>,
-    url: String,
-    sha512: Option<String>,
-) -> Result<String, String> {
+fn refuse_update_download(app: &AppHandle, msg: &str) -> Result<String, String> {
+    write_log_line(&format!("[update] download refused: {}", msg));
+    emit_update_progress(app, 0, 0, "failed", Some(msg));
+    Err(msg.to_string())
+}
 
-    let fail = |msg: String| {
-        write_log_line(&format!("[update] download refused: {}", msg));
-        emit_update_progress(&app, 0, 0, "failed", Some(&msg));
-        msg
-    };
-    let configured = storage
-        .get(crate::net_policy::BACKEND_BASE_URL_KEY, None)
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    if !crate::net_policy::update_url_allowed(&url, &configured) {
-        return Err(fail("Update download address is not on the configured or official server".to_string()));
+fn valid_fork_release_tag(tag: &str) -> Option<(&str, &str)> {
+    let rest = tag.strip_prefix('v')?;
+    let (version, sequence) = rest.rsplit_once("-windows.")?;
+    let valid_version = version.split('.').count() == 3
+        && version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    let valid_sequence = !sequence.is_empty()
+        && !sequence.starts_with('0')
+        && sequence.bytes().all(|b| b.is_ascii_digit());
+    (valid_version && valid_sequence).then_some((version, sequence))
+}
+
+/// 自有更新只接受固定仓库里、由发布流程命名的标签和安装包。
+/// 前端清单不提供 URL；即使 IPC 参数被篡改，也拼不出 GitHub 以外的地址。
+fn fork_update_url(tag: &str, asset: &str) -> Option<String> {
+    let (version, _) = valid_fork_release_tag(tag)?;
+    if asset != format!("SayIt_{version}_x64-setup.exe") {
+        return None;
     }
-    // 两个更新通道的 manifest 都带 sha512（2026-10 核对过）。没有哈希就无从确认下到的是什么，不下。
-    let Some(expected_sha512) = non_empty(sha512.as_deref()).map(str::to_string) else {
-        return Err(fail("Update manifest has no SHA-512 checksum".to_string()));
+    Some(format!(
+        "https://github.com/jasmineamber/SayIt/releases/download/{tag}/{asset}"
+    ))
+}
+
+fn valid_sha512_base64(value: &str) -> bool {
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .is_ok_and(|bytes| bytes.len() == 64)
+}
+
+async fn download_verified_update(
+    app: &AppHandle,
+    url: &str,
+    sha512: Option<&str>,
+) -> Result<String, String> {
+    let Some(expected_sha512) = non_empty(sha512).map(str::to_string) else {
+        return refuse_update_download(app, "Update manifest has no SHA-512 checksum");
     };
-    let Some(filename) = installer_file_name(&url) else {
-        return Err(fail("Update download address does not point to an installer".to_string()));
+    let Some(filename) = installer_file_name(url) else {
+        return refuse_update_download(app, "Update download address does not point to an installer");
     };
 
     // 必须带 User-Agent：生产环境 AWS WAF 的 NoUserAgent_HEADER 规则会拦截无 UA 的请求（403）
@@ -461,8 +476,8 @@ pub async fn download_update(
     let file_path = temp_dir.join(&filename);
     // 先写到 .part，校验通过才改名：半截文件永远不会被当成可安装的包。
     let part_path = temp_dir.join(format!("{}.part", filename));
-    let (downloaded, total) = fetch_installer_part(&client, &url, &part_path, &mut |done, total, status, error| {
-        emit_update_progress(&app, done, total, status, error)
+    let (downloaded, total) = fetch_installer_part(&client, url, &part_path, &mut |done, total, status, error| {
+        emit_update_progress(app, done, total, status, error)
     })
     .await?;
 
@@ -470,7 +485,7 @@ pub async fn download_update(
     // 先报完成再发现哈希不对，等于让一个坏包进入待安装状态。
     {
         let actual = file_sha512_base64(&part_path).map_err(|e| {
-            emit_update_progress(&app, downloaded, total, "failed", Some(&e));
+            emit_update_progress(app, downloaded, total, "failed", Some(&e));
             e
         })?;
         if actual != expected_sha512 {
@@ -478,7 +493,7 @@ pub async fn download_update(
             let _ = std::fs::remove_file(&part_path);
             let msg = "Update package integrity check failed (SHA-512 mismatch)".to_string();
             write_log_line("[update] downloaded package failed SHA-512 verification, discarded");
-            emit_update_progress(&app, downloaded, total, "failed", Some(&msg));
+            emit_update_progress(app, downloaded, total, "failed", Some(&msg));
             return Err(msg);
         }
     }
@@ -490,9 +505,54 @@ pub async fn download_update(
         .map_err(|e| format!("Failed to finalize the downloaded installer: {}", e))?;
     prune_stale_packages(&temp_dir, &filename);
 
-    emit_update_progress(&app, downloaded, total.max(downloaded), "completed", None);
+    emit_update_progress(app, downloaded, total.max(downloaded), "completed", None);
 
     Ok(file_path.to_string_lossy().to_string())
+}
+
+/// 下载更新安装包到临时目录，下载过程中通过 update-download-progress 事件上报真实字节进度。
+/// sha512（manifest 里的 Base64）必须有，落盘后校验，不通过直接删掉并报错。
+/// 下载地址必须与服务器设置或官方地址同源（net_policy::update_url_allowed）。
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+    storage: State<'_, Storage>,
+    url: String,
+    sha512: Option<String>,
+) -> Result<String, String> {
+    let configured = storage
+        .get(crate::net_policy::BACKEND_BASE_URL_KEY, None)
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    if !crate::net_policy::update_url_allowed(&url, &configured) {
+        return refuse_update_download(
+            &app,
+            "Update download address is not on the configured or official server",
+        );
+    }
+    download_verified_update(&app, &url, sha512.as_deref()).await
+}
+
+/// 下载自有 GitHub Release 的 Windows 安装包。仓库和 URL 都由这里固定，
+/// 清单只能选择符合命名规则的标签、版本化文件名和 SHA-512。
+#[tauri::command]
+pub async fn download_fork_update(
+    app: AppHandle,
+    tag: String,
+    asset: String,
+    sha512: Option<String>,
+) -> Result<String, String> {
+    let Some(url) = fork_update_url(&tag, &asset) else {
+        return refuse_update_download(&app, "Own update release identity is invalid");
+    };
+    let Some(expected) = non_empty(sha512.as_deref()) else {
+        return refuse_update_download(&app, "Update manifest has no SHA-512 checksum");
+    };
+    if !valid_sha512_base64(expected) {
+        return refuse_update_download(&app, "Update manifest has an invalid SHA-512 checksum");
+    }
+    download_verified_update(&app, &url, Some(expected)).await
 }
 
 /// 把安装包下载（或接着下载）到 `part_path`。返回 (已下载字节, 总字节)。
@@ -1143,6 +1203,26 @@ mod update_path_tests {
         assert!(installer_file_name("https://sayitapp.site/a/run.bat").is_none());
         assert!(installer_file_name(&format!("https://sayitapp.site/a/..%5Cevil.{UPDATE_PACKAGE_EXTENSION}")).is_none());
         assert!(installer_file_name("https://sayitapp.site/").is_none());
+    }
+
+    #[test]
+    fn fork_update_url_is_pinned_to_the_release_repository_and_versioned_names() {
+        assert_eq!(
+            fork_update_url("v0.2.8-windows.2", "SayIt_0.2.8_x64-setup.exe").as_deref(),
+            Some("https://github.com/jasmineamber/SayIt/releases/download/v0.2.8-windows.2/SayIt_0.2.8_x64-setup.exe")
+        );
+        assert!(fork_update_url("v0.2.8", "SayIt_0.2.8_x64-setup.exe").is_none());
+        assert!(fork_update_url("v0.2.8-windows.0", "SayIt_0.2.8_x64-setup.exe").is_none());
+        assert!(fork_update_url("v0.2.8-windows.1", "SayIt_0.2.9_x64-setup.exe").is_none());
+        assert!(fork_update_url("v0.2.8-windows.1/../../x", "SayIt_0.2.8_x64-setup.exe").is_none());
+    }
+
+    #[test]
+    fn fork_update_checksum_must_be_a_base64_sha512() {
+        let good = base64::engine::general_purpose::STANDARD.encode([7u8; 64]);
+        assert!(valid_sha512_base64(&good));
+        assert!(!valid_sha512_base64("not-a-sha512"));
+        assert!(!valid_sha512_base64(&base64::engine::general_purpose::STANDARD.encode([7u8; 32])));
     }
 
     #[test]

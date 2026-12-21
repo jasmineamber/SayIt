@@ -28,6 +28,7 @@ dirs = "5"
 hostname = "0.4"
 whoami = "1"
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
 # 校验更新安装包的 SHA-512（manifest 里给的是 Base64 编码）。安装包下载后会在临时
 # 目录里等到用户点更新，驻留时间可能很长，装之前必须确认它还是我们下载的那一个。
 sha2 = "0.10.8"
@@ -87,6 +88,10 @@ windows = { version = "0.58", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Accessibility",
   "Win32_System_Threading",
+  "Win32_Storage_FileSystem",
+  "Win32_Storage_Packaging_Appx",
+  "Win32_UI_Shell",
+  "Win32_System_ApplicationInstallationAndServicing",
   # GetProcessMemoryInfo：报告本地模型加载后的真实内存占用（诊断页 + 调优实测）
   "Win32_System_ProcessStatus",
   "Win32_System_DataExchange",

@@ -33,6 +33,7 @@ const h = vi.hoisted(() => {
     } as Record<string, unknown>,
     pasteResult: { ok: true, strategy: 'clipboard' } as Record<string, unknown>,
     settings: {} as Record<string, unknown>,
+    activationBlocked: false,
   }
   return { state, on }
 })
@@ -48,6 +49,12 @@ vi.mock('../../bridge', () => {
     setCardHotkeys: fn(),
     copyText: fn(),
     emit: fn(),
+    invoke: vi.fn((command: string) =>
+      Promise.resolve(
+        command === 'is_voice_input_activation_blocked'
+          ? h.state.activationBlocked
+          : undefined,
+      )),
     listen: vi.fn(() => Promise.resolve(() => { })),
     muteSystemOutput: fn(),
     restoreSystemOutput: fn(),
@@ -238,6 +245,7 @@ beforeEach(() => {
     editable: true, hwnd: '100', focusHwnd: '101', process: 'notepad.exe', probeId: 1, verdict: 'editable', detail: 'test',
   }
   h.state.pasteResult = { ok: true, strategy: 'clipboard' }
+  h.state.activationBlocked = false
   provider.mode = 'server'
   provider.ready = true
   provider.stopAccepted = true
@@ -254,6 +262,7 @@ beforeEach(() => {
   vi.mocked(bridge.updateOverlay).mockClear()
   vi.mocked(bridge.hideOverlay).mockClear()
   vi.mocked(bridge.deleteAudioFile).mockClear()
+  vi.mocked(bridge.invoke).mockClear()
 })
 
 afterEach(() => {
@@ -284,6 +293,68 @@ describe('RecorderOrchestrator 主路径', () => {
     expect(orch.getState()).toBe('idle')
     expect(overlayStates()).toContain('listening')
     expect(overlayStates()).toContain('thinking')
+  })
+})
+
+describe('应用黑名单快捷键拦截', () => {
+  it('按键当时命中黑名单时，所有开始入口都不会启动录音', async () => {
+    h.state.settings.shortcutTranslate = 'Ctrl+Alt+T'
+    h.state.settings.shortcutAsk = 'Ctrl+Alt+A'
+    await startedOrchestrator()
+
+    emit('ptt-down', { source: 'rust_hook', activationBlocked: true })
+    emit('ptt-toggle', { source: 'rust_hook', activationBlocked: true })
+    emit('hands-free', { source: 'globalShortcut', activationBlocked: true })
+    emit('translate', { source: 'globalShortcut', activationBlocked: true })
+    emit('ask', { source: 'globalShortcut', activationBlocked: true })
+    await flush()
+
+    expect(orch.getState()).toBe('idle')
+    expect(provider.start).not.toHaveBeenCalled()
+    expect(overlayStates()).not.toContain('listening')
+  })
+
+  it('WebView 回退命中黑名单时同样不会开始', async () => {
+    h.state.activationBlocked = true
+    await startedOrchestrator()
+
+    emit('ptt-down', { source: 'webview_fallback' })
+    await flush()
+
+    expect(orch.getState()).toBe('idle')
+    expect(provider.start).not.toHaveBeenCalled()
+  })
+
+  it('WebView 回退的异步判定尚未完成时松手，不会延迟补发启动', async () => {
+    await startedOrchestrator()
+
+    emit('ptt-down', { source: 'webview_fallback' })
+    emit('ptt-up', { source: 'webview_fallback' })
+    await flush()
+
+    expect(orch.getState()).toBe('idle')
+    expect(provider.start).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { event: 'ptt-toggle', payload: { source: 'rust_hook', activationBlocked: true } },
+    { event: 'hands-free', payload: { source: 'globalShortcut', activationBlocked: true } },
+    { event: 'translate', payload: { source: 'globalShortcut', activationBlocked: true } },
+    { event: 'ask', payload: { source: 'globalShortcut', activationBlocked: true } },
+  ])('已经开始的录音收到带拦截结果的 $event 时仍会正常停止', async ({ event, payload }) => {
+    h.state.settings.shortcutTranslate = 'Ctrl+Alt+T'
+    h.state.settings.shortcutAsk = 'Ctrl+Alt+A'
+    await startedOrchestrator()
+    emit('ptt-down', { source: 'rust_hook', activationBlocked: false })
+    await flush()
+    expect(orch.getState()).toBe('recording')
+    feedAudio(1)
+
+    emit(event, payload)
+    await flush()
+
+    expect(provider.stop).toHaveBeenCalledTimes(1)
+    expect(orch.getState()).not.toBe('recording')
   })
 })
 
