@@ -489,6 +489,9 @@ fn process_key(vk: u32, is_kdown: bool, is_kup: bool, is_modifier: bool, flags: 
                     queue_release(state, ptt_vk, "shortcut_capture");
                 }
                 state.hf_key_down.store(false, Ordering::SeqCst);
+                for key in &state.voice_keys {
+                    key.key_down.store(false, Ordering::SeqCst);
+                }
             }
         });
         // WebKit 不给 Fn 发 DOM 事件，由这里回报（复用 mouse-shortcut-captured 通道）
@@ -617,6 +620,7 @@ fn process_key(vk: u32, is_kdown: bool, is_kup: bool, is_modifier: bool, flags: 
             if is_kdown && !modifiers_block_down {
                 consumed = true;
                 if begin_hf_press(&state.hf_key_down) {
+                    state.hf_press_started_ms.store(now_ms(), Ordering::SeqCst);
                     send_action(HookAction::HfToggle {
                         vk,
                         activation: None,
@@ -625,6 +629,8 @@ fn process_key(vk: u32, is_kdown: bool, is_kup: bool, is_modifier: bool, flags: 
             }
             if is_kup && end_hf_press(&state.hf_key_down) {
                 consumed = true;
+                // 松开时报按了多久，前端据此判断是不是「按住说话」（issue #110）
+                send_action(hf_release_action(state, vk));
             }
         }
 
@@ -637,6 +643,24 @@ fn process_key(vk: u32, is_kdown: bool, is_kup: bool, is_modifier: bool, flags: 
             }
             if is_kup && end_hf_press(&state.ai_toggle_key_down) {
                 consumed = true;
+            }
+        }
+
+        // 语音翻译 / 随便问的单键：同免提（按下触发，松开报按了多久）
+        if !is_ptt_key && !is_hf_key && !is_ai_toggle_key {
+            if let Some(key) = voice_key_for(state, vk) {
+                if is_kdown && !modifiers_block_down {
+                    consumed = true;
+                    if let Some(action) = voice_key_press(key, vk, false) {
+                        send_action(action);
+                    }
+                }
+                if is_kup {
+                    if let Some(action) = voice_key_release(key, vk) {
+                        consumed = true;
+                        send_action(action);
+                    }
+                }
             }
         }
     });
@@ -690,6 +714,7 @@ unsafe fn handle_mouse_event(event_type: CGEventType, event: CGEventRef) -> bool
             if is_down {
                 consumed = true;
                 if begin_hf_press(&state.hf_key_down) {
+                    state.hf_press_started_ms.store(now_ms(), Ordering::SeqCst);
                     send_action(HookAction::HfToggle {
                         vk,
                         activation: None,
@@ -698,6 +723,7 @@ unsafe fn handle_mouse_event(event_type: CGEventType, event: CGEventRef) -> bool
             }
             if is_up && end_hf_press(&state.hf_key_down) {
                 consumed = true;
+                send_action(hf_release_action(state, vk));
             }
         }
         if is_ai_toggle_key {
@@ -709,6 +735,22 @@ unsafe fn handle_mouse_event(event_type: CGEventType, event: CGEventRef) -> bool
             }
             if is_up && end_hf_press(&state.ai_toggle_key_down) {
                 consumed = true;
+            }
+        }
+        if !is_ptt_key && !is_hf_key && !is_ai_toggle_key {
+            if let Some(key) = voice_key_for(state, vk) {
+                if is_down {
+                    consumed = true;
+                    if let Some(action) = voice_key_press(key, vk, false) {
+                        send_action(action);
+                    }
+                }
+                if is_up {
+                    if let Some(action) = voice_key_release(key, vk) {
+                        consumed = true;
+                        send_action(action);
+                    }
+                }
             }
         }
     });

@@ -43,9 +43,10 @@ import { describeProviderError } from '@/lib/errorMessages'
 import { loadAiProfiles } from './aiProfileStore'
 import { isProfileComplete, profileSubtitle, profileTitle, type AiProfile } from './aiProviderCatalog'
 import { ComboShortcutInput } from './ShortcutInputs'
+import { inputClass as fieldClass, textareaClass as fieldTextareaClass } from '@/components/ui/input'
 
-const inputClass = 'h-8 w-full rounded-md border border-input-border bg-input-bg px-2.5 text-xs'
-const textareaClass = 'w-full resize-y rounded-md border border-input-border bg-input-bg px-3 py-2 text-xs leading-normal'
+const inputClass = fieldClass()
+const textareaClass = fieldTextareaClass()
 
 /** 设置变了就让录音器重读（下一次录音生效）；开关和快捷键还要让 Rust 重新注册。 */
 async function persist(key: string, value: unknown, options: { shortcuts?: boolean } = {}) {
@@ -181,7 +182,7 @@ function PromptEditor({
   const [open, setOpen] = useState(false)
 
   return (
-    <div className="border-t border-border pt-4">
+    <div className="border-t border-divider pt-4">
       <div className="flex items-center justify-between gap-3">
         <button
           type="button"
@@ -248,7 +249,7 @@ function ActionDetails({
   const [open, setOpen] = useState(false)
   const shown = open || attention
   return (
-    <div className="mt-2">
+    <div>
       <button
         type="button"
         onClick={() => setOpen(!shown)}
@@ -427,25 +428,25 @@ export default function VoiceActionsSection() {
   }
 
   return (
-    // 放在「键盘快捷键」卡片里，和上面的快捷键行排成同一列
+    // 放在「快捷键」分组面板里，两行各自是面板的直接子元素（面板靠这个画分隔线）
     <>
       {/* ── 语音翻译 ──
           和上面两行同一个形态（左边名称和说明，右边快捷键），右边对齐。没有单独的开关：
-          设了快捷键就是开启，下面出现折叠着的设置；清空快捷键就关闭、整块消失。 */}
-      <div>
-        <ComboShortcutInput
-          value={settings.translateShortcut}
-          comboOnly
-          validate={(value) => checkVoiceActionShortcut(value, 'translate')}
-          onChange={(value) => {
-            update({ translateShortcut: value })
-            void persist(k.translateShortcut, value, { shortcuts: true })
-          }}
-          label={t('voiceActions.translate.title')}
-          description={t('voiceActions.translate.desc')}
-        />
+          设了快捷键就是开启，下面出现折叠着的设置；清空快捷键就关闭、整块消失。
+          按法和语音输入一样：单键 / 鼠标键可以短按开关、也可以按住说；组合键只能短按（没有松开事件）。 */}
+      <ComboShortcutInput
+        layout="row"
+        value={settings.translateShortcut}
+        validate={(value) => checkVoiceActionShortcut(value, 'translate')}
+        onChange={(value) => {
+          update({ translateShortcut: value })
+          void persist(k.translateShortcut, value, { shortcuts: true })
+        }}
+        label={t('voiceActions.translate.title')}
+        description={t('voiceActions.translate.desc')}
+      >
         {settings.translateShortcut && noUsableAi && (
-          <Feedback className="mt-3" tone="warning" message={t('voiceActions.noAi')} />
+          <Feedback tone="warning" message={t('voiceActions.noAi')} />
         )}
         {settings.translateShortcut && (
           <ActionDetails
@@ -487,25 +488,25 @@ export default function VoiceActionsSection() {
             />
           </ActionDetails>
         )}
-      </div>
+      </ComboShortcutInput>
 
       {/* ── 随便问 ──
           和上面两行同一个形态（左边名称和说明，右边快捷键），右边对齐。没有单独的开关：
-          设了快捷键就是开启，下面出现折叠着的设置；清空快捷键就关闭、整块消失。 */}
-      <div>
-        <ComboShortcutInput
-          value={settings.askShortcut}
-          comboOnly
-          validate={(value) => checkVoiceActionShortcut(value, 'ask')}
-          onChange={(value) => {
-            update({ askShortcut: value })
-            void persist(k.askShortcut, value, { shortcuts: true })
-          }}
-          label={t('voiceActions.ask.title')}
-          description={t('voiceActions.ask.desc')}
-        />
+          设了快捷键就是开启，下面出现折叠着的设置；清空快捷键就关闭、整块消失。
+          按法和语音输入一样：单键 / 鼠标键可以短按开关、也可以按住说；组合键只能短按（没有松开事件）。 */}
+      <ComboShortcutInput
+        layout="row"
+        value={settings.askShortcut}
+        validate={(value) => checkVoiceActionShortcut(value, 'ask')}
+        onChange={(value) => {
+          update({ askShortcut: value })
+          void persist(k.askShortcut, value, { shortcuts: true })
+        }}
+        label={t('voiceActions.ask.title')}
+        description={t('voiceActions.ask.desc')}
+      >
         {settings.askShortcut && noUsableAi && (
-          <Feedback className="mt-3" tone="warning" message={t('voiceActions.noAi')} />
+          <Feedback tone="warning" message={t('voiceActions.noAi')} />
         )}
         {settings.askShortcut && (
           <ActionDetails
@@ -572,7 +573,7 @@ export default function VoiceActionsSection() {
                       type="button"
                       onClick={() => { void saveSearchKey().then(testSearchKey) }}
                       disabled={searchTest?.state === 'running'}
-                      className="h-8 shrink-0 rounded-md border border-input bg-muted px-3 text-xs transition-colors hover:bg-accent disabled:opacity-50"
+                      className="h-8 shrink-0 rounded-md border border-input-border bg-muted px-3 text-xs transition-colors hover:bg-accent disabled:opacity-50"
                     >
                       {searchTest?.state === 'running' ? t('voiceActions.search.testing') : t('voiceActions.search.test')}
                     </button>
@@ -620,7 +621,7 @@ export default function VoiceActionsSection() {
             />
           </ActionDetails>
         )}
-      </div>
+      </ComboShortcutInput>
     </>
   )
 }

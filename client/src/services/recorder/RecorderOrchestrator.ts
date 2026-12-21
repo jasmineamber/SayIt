@@ -3,6 +3,7 @@ import { matchRealEndpoint, startCapture, stopCapture, type ActiveMicrophoneInfo
 import { isVirtualLabel, rememberWorkingMic, resolveMicPlan, type CaptureEndpoint, type MicPlan } from '../micRouting'
 import { getProvider, MID_SESSION_DISCONNECT_ERROR, type TranscriptionProvider, type TranscriptionCallbacks, type FinalResult } from '../transcription'
 import { resolveAiPolicy, serverShouldPolish, type AiConfigSnapshot } from '../transcription/aiPolicy'
+import { aiProcessingAllowanceMs } from '../transcription/aiTimeout'
 import { getRuntimeServerAiSource } from '../transcription/serverAiSource'
 import { getServerAiAvailability, takeServerAiToast } from '../transcription/serverAiAvailability'
 import { loadSelectionAiConfig } from '../transcription/selectionAi'
@@ -22,6 +23,7 @@ import {
   getActivePresetId,
   getPromptPresets,
   getSetting,
+  setSetting,
   setActivePresetId,
   type HistoryFailReasonCode,
   type HistoryRecord,
@@ -59,6 +61,7 @@ import { MicLevelMonitor } from './MicLevelMonitor'
 import { HistoryWriter, type HistoryMetadata } from './HistoryWriter'
 import { RunState } from './RunState'
 import { InsertionController } from './InsertionController'
+import { noteInsertCardOutcome, shouldNudgeAllowDirectInsert } from './insertCardNudge'
 import { defaultRecordingSettings, type RecordingSettings } from './RecordingSettings'
 import { createDefaultUserStats } from '../personalization/defaults'
 import { resolvePromptRouting } from '../personalization/promptRouter'
@@ -69,12 +72,13 @@ import {
 } from '../personalization/store'
 import type { PromptResolution, UserStats } from '../personalization/types'
 import type { PTTEventPayload, RecorderState } from './types'
-import { MAX_RECORDING_SEC, RECORDING_COUNTDOWN_SEC } from './types'
+import { HANDS_FREE_HOLD_MS, MAX_RECORDING_SEC, RECORDING_COUNTDOWN_SEC } from './types'
 import {
   summarizeAppContext as _summarizeAppContext,
   buildStatsAppId as _buildStatsAppId,
   isModifierPTTSetting as _isModifierPTTSetting,
   computeProcessingTimeoutMs as _computeProcessingTimeoutMs,
+  isMissingMicError,
 } from './helpers'
 import { getLocale, t } from '@/i18n'
 import { describeProviderError } from '@/lib/errorMessages'
@@ -114,6 +118,13 @@ const INSERTION_TIMEOUT_MS = 15000
 /** 顺延次数上限；用尽就强制把界面从「处理中」放出来。 */
 const MAX_INSERTION_TIMEOUT_EXTENSIONS = 3
 const MODIFIER_PTT_RELEASE_GUARD_MS = 200
+/**
+ * 进入 recording 后等第一帧 PCM 再开始计时、播就绪提示音，最多等这么久。
+ * 计时一动用户就开口；以前计时在发出 start 时就开始，而第一帧可能还要几百毫秒（issue #115
+ * 的日志里约 300ms），开头几个字落在麦克风还没交数据的那段里。等不到也照常开始，
+ * 不能让悬浮窗一直停在等待状态；麦克风真没数据时由音量提醒那一路报。
+ */
+const LISTENING_START_MAX_WAIT_MS = 1500
 /**
  * 语音翻译的 AI 超时。润色超时只是插原文，翻译超时等于整次白说，所以比润色的 8 秒长；
  * 又必须短于处理超时（服务器模式基础 15 秒 + 按时长追加），否则界面先报「处理超时」。
@@ -206,9 +217,16 @@ export class RecorderOrchestrator {
   private finalizingLateRunId = 0
   /** 当前 fallback 卡片对应的 run token；用于拒绝队列中迟到的旧 dismiss。 */
   private activeFallbackToken = 0
+  /** 当前那张「可能已写入」卡片，用来记录它是被关掉还是被复制（insertCardNudge.ts） */
+  private insertCard: { token: number; process: string } | null = null
   /** Guard against re-entrant startRecording calls during async setup */
   private startRecordingLock = false
   private processingTimeoutId: ReturnType<typeof setTimeout> | null = null
+  /** 在等第一帧才开始计时的那次录音；0 = 没有在等。 */
+  private listeningStartRunId = 0
+  private listeningStartTimerId: ReturnType<typeof setTimeout> | null = null
+  /** 已经开始计时的那次录音；波形只在这之后推。 */
+  private listeningRunId = 0
   /** 插入阶段专属超时；处理超时在 onFinal 里已被清掉，管不到这一段。 */
   private insertionTimeoutId: ReturnType<typeof setTimeout> | null = null
   private timedOutProcessingContext: TimedOutProcessingContext | null = null
@@ -218,6 +236,17 @@ export class RecorderOrchestrator {
   private readonly history = new HistoryWriter(this.audioArchive)
 
   private handsFreeMode = false
+  /**
+   * 这一次免提按下是不是「开始录音」的那一下。只有它松开时才可能是「按住说话」：
+   * 录音中按下去是停止，那一下松开不能再做任何事。每次松开都清掉。
+   */
+  private handsFreeHoldCandidate = false
+  /**
+   * 「按住免提键也能说话」的一次性提示。独立的按住说话键 0.2.8 并入免提键、这个行为默认打开，
+   * 老用户不知道按住会松手即停，所以第一次用免提键录完、文字插进去之后在悬浮窗说一次。
+   */
+  private holdTipShown = false
+  private holdTipPending = false
   private pttSuppressed = false
   /** 这一代录音因服务器不提供 AI 整理而插了原文（0 = 没有）。插字后据此提示一次 */
   private serverAiUnavailableRunId = 0
@@ -525,6 +554,7 @@ export class RecorderOrchestrator {
         }
         addRuntimeEvent('info', 'recorder', 'Card dismissed with Esc', { token })
         this.activeFallbackToken = 0
+        this.noteInsertCardClosed(token, 'user_closed')
         // 关掉失败卡也算"我不等了"：之后迟到的结果只许落历史，不许再插字。
         if (token === this.lateResultRunId) {
           this.lateResultAbandoned = true
@@ -559,6 +589,7 @@ export class RecorderOrchestrator {
     bridge.onCardDismissed(({ reason, token }) => {
       addRuntimeEvent('info', 'recorder', 'Overlay reported a dismissed card', { reason, token })
       this.overlayService.noteCardDismissed(token)
+      this.noteInsertCardClosed(token, reason)
       if (token !== 0 && token === this.activeFallbackToken) {
         this.activeFallbackToken = 0
       }
@@ -654,13 +685,22 @@ export class RecorderOrchestrator {
       }
       const accept = () => {
         addRuntimeEvent('info', 'ptt', 'event:hands_free accepted', this.getPTTEventContext(payload))
+        const wasIdle = this.state === 'idle'
         this.pttToggle(true)
+        // pttToggle 在真正开始录音时同步把 handsFreeMode 置为 true；被冷却挡掉或状态不对时不会
+        this.handsFreeHoldCandidate = wasIdle && this.handsFreeMode
       }
       if (this.state === 'idle') this.guardHotkeyStart(payload, accept)
       else accept()
     })
 
-    // 语音翻译 / 随便问：和免提一样按一次开始、再按一次结束。设了快捷键就是开启；
+    bridge.onHandsFreeUp((payload) => {
+      this.activationRequestSeq += 1
+      this.handleHandsFreeUp(payload)
+    })
+
+    // 语音翻译 / 随便问：和免提一样，短按开始、再短按结束；设成单键时还能按住说、松开就停
+    // （松开走 voice-action-up，和免提键共用 handleHandsFreeUp）。设了快捷键就是开启；
     // 这里再判一次，是为了挡住快捷键刚清空、Rust 还没来得及注销的那一下。
     const onVoiceAction = (intent: Exclude<VoiceIntent, 'dictate'>, payload: unknown) => {
       if (this.pttSuppressed) {
@@ -674,13 +714,19 @@ export class RecorderOrchestrator {
       }
       const accept = () => {
         addRuntimeEvent('info', 'ptt', `event:${intent} accepted`, this.getPTTEventContext(payload))
+        const wasIdle = this.state === 'idle'
         this.pttToggle(true, intent)
+        this.handsFreeHoldCandidate = wasIdle && this.handsFreeMode
       }
       if (this.state === 'idle') this.guardHotkeyStart(payload, accept)
       else accept()
     }
     bridge.onToggleTranslate((payload) => onVoiceAction('translate', payload))
     bridge.onToggleAsk((payload) => onVoiceAction('ask', payload))
+    bridge.onVoiceActionUp((payload) => {
+      this.activationRequestSeq += 1
+      this.handleHandsFreeUp(payload)
+    })
 
     // 答案卡上的来源链接。只放行 http(s)：链接来自模型的回答，不能把任意协议交给系统打开。
     bridge.onOverlayOpenLink(({ url }) => {
@@ -703,6 +749,7 @@ export class RecorderOrchestrator {
   }
 
   cleanup() {
+    this.clearListeningStartWait()
     this.clearProcessingTimeout()
     this.micLevel.clearAutoCancelTimer()
     this.micLevel.invalidateProbes()
@@ -779,6 +826,7 @@ export class RecorderOrchestrator {
       streamingDisplay,
       injectHotwords,
       noiseSuppression,
+      handsFreeHoldTipShown,
     ] = await Promise.all([
       getSetting('selectedMic', ''),
       getSetting('muteSystemAudioWhileRecording', false),
@@ -794,6 +842,7 @@ export class RecorderOrchestrator {
       getSetting('streamingDisplayEnabled', false),
       getSetting('injectHotwordsToPrompt', false),
       getSetting('micNoiseSuppression', true),
+      getSetting('handsFreeHoldTipShown', false),
     ])
 
     this.settings = {
@@ -812,6 +861,7 @@ export class RecorderOrchestrator {
       appPromptRules,
       streamingDisplay: Boolean(streamingDisplay),
     }
+    this.holdTipShown = Boolean(handsFreeHoldTipShown)
     this.userStats = userStats
     try {
       this.voiceActions = await loadVoiceActionSettings()
@@ -961,6 +1011,29 @@ export class RecorderOrchestrator {
 
 
 
+  /** 开始计时 + 就绪提示音，见 LISTENING_START_MAX_WAIT_MS。每次录音只生效一次。 */
+  private beginListening(runId: number, trigger: 'first_pcm' | 'pcm_already_flowing' | 'wait_timeout') {
+    if (this.listeningStartRunId !== runId) return
+    this.clearListeningStartWait()
+    if (!this.isRunCurrent(runId) || this.state !== 'recording') return
+    addRuntimeEvent('info', 'recorder', 'Listening started', {
+      trigger,
+      waitMs: Math.round(performance.now() - this.run.recordStartPerf),
+    })
+    this.listeningRunId = runId
+    this.overlayService.startListeningTicker(runId)
+    // 就绪提示音刚触发，稍后再静音系统输出（避免把提示音一起静掉）
+    this.scheduleSystemMuteIfEnabled()
+  }
+
+  private clearListeningStartWait() {
+    this.listeningStartRunId = 0
+    if (this.listeningStartTimerId) {
+      clearTimeout(this.listeningStartTimerId)
+      this.listeningStartTimerId = null
+    }
+  }
+
   private getLiveElapsedSec() {
     if (this.state === 'recording' && this.run.recordStartPerf > 0) {
       return elapsedSecFromPerf(this.run.recordStartPerf)
@@ -979,6 +1052,7 @@ export class RecorderOrchestrator {
       handsFreeMode: this.handsFreeMode,
       textInsertionInFlight: this.textInsertionInFlight,
     })
+    this.clearListeningStartWait()
     this.clearProcessingTimeout()
     this.clearInsertionTimeout()
     this.micLevel.clearAutoCancelTimer()
@@ -1440,7 +1514,7 @@ export class RecorderOrchestrator {
       case 'stale':
         return
       case 'fallback':
-        this.showFallbackAndReset(text, outcome.reason, runId)
+        this.showFallbackAndReset(text, outcome.reason, runId, outcome.process)
         return
       case 'inserted': {
         this.finishRun(runId)
@@ -1455,7 +1529,16 @@ export class RecorderOrchestrator {
         // 也不能挡在用户和结果之间。每种提示每次运行最多一次（serverAiAvailability.ts）。
         const serverAiToast = takeServerAiToast(runId === this.serverAiUnavailableRunId)
         this.serverAiUnavailableRunId = 0
-        if (serverAiToast && this.state === 'idle') this.overlayService.showServerAiNotice(serverAiToast)
+        if (serverAiToast && this.state === 'idle') {
+          this.overlayService.showServerAiNotice(serverAiToast)
+        } else if (this.holdTipPending && !this.holdTipShown && this.state === 'idle') {
+          // 排在服务器 AI 提示后面：两条同时有时先说那条，这条留到下一次
+          this.holdTipPending = false
+          this.holdTipShown = true
+          this.overlayService.showHoldToTalkTip()
+          addRuntimeEvent('info', 'recorder', 'Hands-free hold-to-talk tip shown')
+          void setSetting('handsFreeHoldTipShown', true).catch(() => { })
+        }
         return
       }
     }
@@ -1465,22 +1548,35 @@ export class RecorderOrchestrator {
    * Show fallback card and transition to idle.
    * Ensures overlay layout is switched to fallback BEFORE hiding other states.
    */
-  private showFallbackAndReset(text: string, reason: string, runId: number) {
+  private showFallbackAndReset(text: string, reason: string, runId: number, process?: string) {
     if (!this.isRunCurrent(runId)) return
+    const isInsertCard = reason === 'insert_unconfirmed' && !!process
+    const nudge = isInsertCard && shouldNudgeAllowDirectInsert(process)
     addRuntimeEvent('info', 'recorder', 'Showing fallback card', {
       runId,
       reason,
       textLen: text.length,
       stateBeforeReset: this.state,
+      ...(isInsertCard && { process, nudge }),
     })
     // 先发布带本代 token 的 fallback，再结束 run；后续旧 dismiss 只能匹配这张卡片。
     this.activeFallbackToken = runId
-    this.overlayService.showFallback(text, reason, runId)
+    this.insertCard = isInsertCard ? { token: runId, process: process! } : null
+    this.overlayService.showFallback(text, reason, runId, { process, nudge })
     this.finishRun(runId)
     // Then: transition to idle but keep overlay visible
     if (this.state === 'processing') {
       this.resetToIdle({ keepOverlay: true })
     }
+  }
+
+  /** 「可能已写入」卡片收场：关掉 / 复制 / 点了不再提示，各记一笔。别的卡片不管。 */
+  private noteInsertCardClosed(token: number, reason: string) {
+    const card = this.insertCard
+    if (!card || token === 0 || token !== card.token) return
+    this.insertCard = null
+    const outcome = reason === 'copied' ? 'copied' : reason === 'allow_direct_insert' ? 'allowed' : 'closed'
+    noteInsertCardOutcome(card.process, outcome)
   }
 
   // ── Connection management ──
@@ -1770,7 +1866,10 @@ export class RecorderOrchestrator {
         hotwords: this.settings.hotwords.length > 0 ? this.settings.hotwords : undefined,
         language: this.settings.language || undefined,
         streamingDisplay: this.settings.streamingDisplay,
-        ...(intent === 'translate' && { aiTimeoutMs: TRANSLATE_AI_TIMEOUT_MS }),
+        ...(intent === 'translate' && {
+          aiTimeoutMs: TRANSLATE_AI_TIMEOUT_MS,
+          translateTarget: this.voiceActions.translate.targetLanguage,
+        }),
       }
       : {
         runId,
@@ -1784,7 +1883,10 @@ export class RecorderOrchestrator {
         hotwords: this.settings.hotwords.length > 0 ? this.settings.hotwords : undefined,
         language: this.settings.language || undefined,
         streamingDisplay: this.settings.streamingDisplay,
-        ...(intent === 'translate' && { aiTimeoutMs: TRANSLATE_AI_TIMEOUT_MS }),
+        ...(intent === 'translate' && {
+          aiTimeoutMs: TRANSLATE_AI_TIMEOUT_MS,
+          translateTarget: this.voiceActions.translate.targetLanguage,
+        }),
       }
 
     // Wrap the async setup so stopRecording can wait for it
@@ -1810,12 +1912,18 @@ export class RecorderOrchestrator {
         (pcmFrame) => {
           if (!this.isRunCurrent(runId)) return
           this.run.audioSentSamples += pcmFrame.length
-          const bars = computeBarsFromPCM(pcmFrame, this.overlayWaveState, {
-            barCount: this.overlayService.getBarCount(),
-            minHeight: 3,
-            maxHeight: 18,
-          })
-          this.overlayService.pushListeningBars(bars)
+          // 先开始计时再推波形：pushListeningBars 发的是 listening 状态，抢在前面会跳过提示音
+          if (pcmFrame.length > 0 && this.listeningStartRunId === runId) this.beginListening(runId, 'first_pcm')
+          // 计时开始前不推波形：建连期间就到的帧会把悬浮窗切成 listening，
+          // 用户看到波形就开口，而此时提示音没响、识别端还没 start，说的话送不出去。
+          if (this.listeningRunId === runId) {
+            const bars = computeBarsFromPCM(pcmFrame, this.overlayWaveState, {
+              barCount: this.overlayService.getBarCount(),
+              minHeight: 3,
+              maxHeight: 18,
+            })
+            this.overlayService.pushListeningBars(bars)
+          }
 
           this.micLevel.onFrame(pcmFrame)
         },
@@ -1828,10 +1936,26 @@ export class RecorderOrchestrator {
       const captureTask = (async () => {
         const { plan, endpoints } = await resolveMicPlan(this.settings.micId)
         let finalPlan: MicPlan = plan
-        let result = await openCapture(plan.deviceId)
+        let selectedMicUnavailable = false
+        let result: Awaited<ReturnType<typeof openCapture>>
+        try {
+          result = await openCapture(plan.deviceId)
+        } catch (error) {
+          // 设置里选的麦克风此刻不在（拔了耳机、合上笔记本盖、换了扩展坞、驱动重装后 deviceId 变了）：
+          // 按 deviceId exact 开流会报 OverconstrainedError / NotFoundError。以前这里直接判启动失败，
+          // 用户每按一次都失败，只能去设置里改回系统默认（2026-12-18 本机日志连着三次）。
+          // 现在改用系统默认把这一次录完，并在悬浮窗说一句；设置不动，那个麦克风回来后照旧用它。
+          if (!plan.deviceId || !isMissingMicError(error) || !this.isRunCurrent(runId)) throw error
+          addRuntimeEvent('warn', 'recorder', 'Selected microphone unavailable; using the system default', {
+            requestedDeviceId: plan.deviceId,
+            error: String(error),
+          })
+          selectedMicUnavailable = true
+          result = await openCapture('')
+        }
         // 开流前网页侧的设备名是空的（没有持久麦克风权限时会这样），对不上号。
         // 现在流开着，名字拿得到了，再判一次；要换就重开一次流，此时还没发 start，丢不了音频。
-        if (plan.reason === 'unmapped' && this.isRunCurrent(runId)) {
+        if (plan.reason === 'unmapped' && !selectedMicUnavailable && this.isRunCurrent(runId)) {
           const retry = await resolveMicPlan('', { endpoints, webDevices: result.devices })
           finalPlan = retry.plan
           if (retry.plan.reason === 'virtual_avoided') {
@@ -1839,7 +1963,7 @@ export class RecorderOrchestrator {
             result = await openCapture(retry.plan.deviceId)
           }
         }
-        return { result, plan: finalPlan, endpoints }
+        return { result, plan: finalPlan, endpoints, selectedMicUnavailable }
       })()
 
       // 并行执行 WebSocket 连接和麦克风采集，减少等待时间
@@ -1848,7 +1972,7 @@ export class RecorderOrchestrator {
         captureTask,
         selectionAiConfigPromise,
       ])
-      const { result: captureResult, plan: micPlan, endpoints: micEndpoints } = captureTaskResult
+      const { result: captureResult, plan: micPlan, endpoints: micEndpoints, selectedMicUnavailable } = captureTaskResult
       if (this.isRunCurrent(runId)) this.activeMic = this.describeActiveMic(captureResult, micEndpoints)
       resolveCaptureReady!()
       if (!this.isRunCurrent(runId)) {
@@ -1897,7 +2021,13 @@ export class RecorderOrchestrator {
       // 若本次会走流式实时显示，录音一开始就让气泡显示占位，避免中途弹出+缩放导致的抖动。
       // 实时读取供应商/WorkspaceId（避免切换供应商后缓存过期，导致非实时模型也弹气泡）。
       void this.applyStreamingActive()
-      this.overlayService.startListeningTicker(runId)
+      // 第一帧多半已经在建连期间到了，这时立刻开始；还没到就等它（见 LISTENING_START_MAX_WAIT_MS）
+      this.listeningStartRunId = runId
+      if (this.run.audioSentSamples > 0) {
+        this.beginListening(runId, 'pcm_already_flowing')
+      } else {
+        this.listeningStartTimerId = setTimeout(() => this.beginListening(runId, 'wait_timeout'), LISTENING_START_MAX_WAIT_MS)
+      }
       if (micPlan.reason !== 'default' && micPlan.reason !== 'explicit') {
         addRuntimeEvent(micPlan.reason === 'virtual_avoided' ? 'info' : 'warn', 'recorder',
           micPlan.reason === 'virtual_avoided'
@@ -1911,17 +2041,23 @@ export class RecorderOrchestrator {
       }
       const micSource = describeMicSource(
         captureResult,
-        this.settings.micId,
+        // 选的麦克风不在、改用了系统默认时，按「跟随系统」描述这一次
+        selectedMicUnavailable ? '' : this.settings.micId,
         t('mic.title'),
         captureResult.devices,
       )
       const avoidedVirtual = micPlan.reason === 'virtual_avoided'
       // 跳过了虚拟声卡要说出来，否则用户会奇怪"系统默认明明是 A，怎么录的是 B"。
       // identity 带上这个标记，同一个麦克风「直接用」和「跳过虚拟声卡后用」各提示一次。
-      const micSourceIdentity = avoidedVirtual ? `${micSource.identity}:avoided-virtual` : micSource.identity
-      const micSourceLabel = avoidedVirtual
-        ? t('mic.avoidedVirtualHint', { device: micSource.label })
-        : micSource.label
+      // 选的麦克风不在而改用默认同理：说清楚为什么录的不是他选的那个。
+      const micSourceIdentity = selectedMicUnavailable
+        ? `${micSource.identity}:selected-unavailable`
+        : avoidedVirtual ? `${micSource.identity}:avoided-virtual` : micSource.identity
+      const micSourceLabel = selectedMicUnavailable
+        ? t('mic.selectedUnavailableHint', { device: micSource.label })
+        : avoidedVirtual
+          ? t('mic.avoidedVirtualHint', { device: micSource.label })
+          : micSource.label
       if (micSourceChanged(this.lastMicSourceIdentity, micSourceIdentity)) {
         this.lastMicSourceIdentity = micSourceIdentity
         this.overlayService.showMicSourceHint({ mode: micSource.mode, label: micSourceLabel })
@@ -1942,8 +2078,7 @@ export class RecorderOrchestrator {
         runId,
         this.micLevel.nextProbeSequence(),
       )
-      // 就绪提示音已触发，稍后再静音系统输出（避免把提示音一起静掉）
-      this.scheduleSystemMuteIfEnabled()
+      // 系统静音跟着就绪提示音走，在 beginListening 里排
       armHandsFreeTimer()
 
       // Check if PTT up arrived while we were initializing
@@ -2006,6 +2141,7 @@ export class RecorderOrchestrator {
     }
     if (this.state !== 'recording' || !this.isRunCurrent(runId)) return
 
+    this.clearListeningStartWait()
     this.overlayService.stopListeningTicker()
     addRuntimeEvent('info', 'recorder', 'Recording stopped')
 
@@ -2117,10 +2253,15 @@ export class RecorderOrchestrator {
       return
     }
 
-    const processingTimeoutMs = this.computeProcessingTimeoutMs(audioDur)
+    // AI 整理按字数多等的那一段要算进处理超时，否则长录音整理还在跑，这里先超时了。
+    const aiAllowanceMs = aiPolicy.allowCall
+      ? aiProcessingAllowanceMs(audioDur, this.run.currentActiveAppContext?.textContext?.selectedText?.length ?? 0)
+      : 0
+    const processingTimeoutMs = this.computeProcessingTimeoutMs(audioDur) + aiAllowanceMs
     addRuntimeEvent('info', 'recorder', 'Entered processing', {
       audioSec: audioDur,
       timeoutMs: processingTimeoutMs,
+      aiAllowanceMs,
       mode: this.provider.mode,
       // 这一段音频到底有没有声音，只记统计量、不记内容。读日志的判据：
       // peakAmplitude=0 且 silenceRatio=1 → 麦克风送来的是纯静音，与 ASR/网络无关。
@@ -2289,6 +2430,44 @@ export class RecorderOrchestrator {
       recorderState: this.state,
       handsFreeMode: this.handsFreeMode,
     })
+  }
+
+  /**
+   * 免提键松开（issue #110）：按住超过 HANDS_FREE_HOLD_MS 再松开就停止，短按照旧当开关，
+   * 录音继续、再按一下才停。固定开着，没有设置项（独立的按住说话键 0.2.8 并入了这里）。
+   *
+   * 不走 pttToggle：它有 500ms 冷却，按住 0.3~0.5 秒松开的那次会被冷却吞掉。
+   * 停止的写法照抄按住说话的 ptt-up：录音中直接停；还在初始化就记一笔，建好后立刻停。
+   * 松开事件漏了（钩子被摘，见 pitfalls 35）也不出事：录音照旧继续，像短按一样再按一下就停。
+   */
+  private handleHandsFreeUp(payload: { heldMs?: number; vk?: number; source?: string }) {
+    const candidate = this.handsFreeHoldCandidate
+    this.handsFreeHoldCandidate = false
+    if (!candidate) return
+    if (!this.holdTipShown) this.holdTipPending = true
+    const heldMs = typeof payload.heldMs === 'number' ? payload.heldMs : 0
+    if (heldMs < HANDS_FREE_HOLD_MS) {
+      addRuntimeEvent('info', 'ptt', 'hands_free short press; keep recording', { heldMs })
+      return
+    }
+    // 按住期间录音已经因为别的原因结束了（Esc 取消、启动失败）
+    if (!this.handsFreeMode) {
+      addRuntimeEvent('info', 'ptt', 'hands_free hold release ignored', { heldMs, ignoreReason: 'not_hands_free', recorderState: this.state })
+      return
+    }
+    if (this.state === 'recording') {
+      this.handsFreeMode = false
+      addRuntimeEvent('info', 'ptt', 'hands_free hold release -> stopRecording', { heldMs })
+      void this.stopRecording()
+      return
+    }
+    if (this.startRecordingLock) {
+      this.handsFreeMode = false
+      addRuntimeEvent('info', 'ptt', 'hands_free hold release deferred — startRecording in progress', { heldMs })
+      this.run.pendingStopWhileStarting = true
+      return
+    }
+    addRuntimeEvent('info', 'ptt', 'hands_free hold release ignored', { heldMs, ignoreReason: 'state_not_recording', recorderState: this.state })
   }
 
   private getPTTEventContext(payload?: unknown) {

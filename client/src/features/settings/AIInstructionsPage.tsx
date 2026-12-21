@@ -25,24 +25,27 @@ import {
   getSetting,
   savePromptPreset,
   setActivePresetId,
-  setBuiltinPromptLanguage,
   setPresetShortcuts,
   type BuiltinPromptLanguage,
   type PromptPreset,
 } from '@/services/store'
-import AIProofreadToggle from './AIProofreadToggle'
+import { Plus, SlidersHorizontal, Sparkles, Wand2 } from 'lucide-react'
+import AIProofreadToggle, { AiMinDurationRow, AiModelRow } from './AIProofreadToggle'
 import HotwordPromptInjectToggle from './HotwordPromptInjectToggle'
 import ContextAwareSection from './ContextAwareSection'
 import AppPromptRulesSection from './AppPromptRulesSection'
 import PromptPresetSection from './PromptPresetSection'
+import { SettingsCollapsibleGroup, SettingsGroup } from './SettingsLayout'
+import { useAiEnabled } from '@/hooks/useAiEnabled'
 import { useT } from '@/i18n/useT'
-import { PageTitle } from '@/components/ui/info-tip'
+import { Button } from '@/components/ui/button'
+import { PageHeader } from '@/components/ui/page-header'
 
 export default function AIInstructionsPage() {
   const t = useT()
+  const aiEnabled = useAiEnabled()
   const [presets, setPresets] = useState<PromptPreset[]>([])
   const [promptLanguage, setPromptLanguage] = useState<BuiltinPromptLanguage>('zh-CN')
-  const [promptLanguageChanging, setPromptLanguageChanging] = useState(false)
   const activePreset = useActivePreset()
   const activePresetId = activePreset.id
   const [editingPreset, setEditingPreset] = useState<PromptPreset | null>(null)
@@ -62,32 +65,10 @@ export default function AIInstructionsPage() {
     void refreshActivePreset()
   }, [])
 
-  const handlePromptLanguageChange = async (language: BuiltinPromptLanguage) => {
-    if (language === promptLanguage || promptLanguageChanging) return
-
-    const previousLanguage = promptLanguage
-    setPromptLanguageChanging(true)
-    try {
-      await setBuiltinPromptLanguage(language)
-      const nextPresets = await getPromptPresets(language)
-      setPromptLanguage(language)
-      setPresets(nextPresets)
-      setPromptPresetsCache(nextPresets)
-      setEditingPreset(null)
-      setEditingShortcut('')
-      await refreshActivePreset()
-    } catch (error) {
-      console.error('[AIInstructionsPage] Failed to switch built-in prompt language:', error)
-      try {
-        await setBuiltinPromptLanguage(previousLanguage)
-      } catch (rollbackError) {
-        console.error('[AIInstructionsPage] Failed to restore built-in prompt language:', rollbackError)
-      }
-      setPromptLanguage(previousLanguage)
-    } finally {
-      setPromptLanguageChanging(false)
-    }
-  }
+  // 「内置 Prompt 语言」的切换 2026-12 从界面上去掉了（用户定）：输出语言跟着用户说的话走，
+  // 内置的整理类 Prompt 都要求保留原话、不翻译（中译英模式除外）。Prompt 本身用中文还是英文写，
+  // 用户感知不到，留着只是多一个看不懂的选项。
+  // 这个设置仍在（ai.builtinPromptLanguage），首次启动按界面语言定好（stores/language.ts 的 initLocaleDefaults）。
 
   // 预设切换快捷键不能和录音热键（免提 / 按住说话）相同，否则一次按键触发两个功能。
   // 预设之间的重复不在这里拦：handleSetPresetShortcut 会自动把旧的清掉（后设的赢）。
@@ -257,46 +238,73 @@ export default function AIInstructionsPage() {
     )))
   }
 
+  // 结构（用户 2026-12 嫌原来五张卡片平铺太复杂）：
+  // 最上面是开关和用哪个 AI；关着时下面全部隐藏 —— 那些设置这时都不生效，留着只会让人以为还要配。
+  // 润色模式是最常用的，排第二；按应用切换收成一行；不常动的三项收进默认折叠的「高级」。
   return (
     <div className="mx-auto max-w-4xl">
-      <PageTitle title={t('nav.aiInstructions')} info={t('aiInstructions.subtitle')} />
+      <PageHeader title={t('nav.aiInstructions')} info={t('aiInstructions.subtitle')} />
 
-      <div className="space-y-6">
-        <AIProofreadToggle />
-        <ContextAwareSection />
-        <HotwordPromptInjectToggle />
+      <div className="space-y-10">
+        {/* 第一组不要标题：页标题就叫「AI 整理」，下面再来一个同名的组标题是重复 */}
+        <SettingsGroup>
+          <AIProofreadToggle />
+          {aiEnabled && <AiModelRow />}
+        </SettingsGroup>
 
-        <PromptPresetSection
-          presets={presets}
-          activePresetId={activePresetId}
-          editingPreset={editingPreset}
-          presetShortcuts={presetShortcuts}
-          editingShortcut={editingShortcut}
-          promptLanguage={promptLanguage}
-          promptLanguageChanging={promptLanguageChanging}
-          validateShortcut={validatePresetShortcut}
-          onSelectPreset={handleSelectPreset}
-          onPromptLanguageChange={handlePromptLanguageChange}
-          onStartNewPreset={handleNewPreset}
-          onStartEditing={handleStartEditing}
-          onEditingPresetChange={setEditingPreset}
-          onEditingShortcutChange={setEditingShortcut}
-          onCancelEditing={handleCancelEditing}
-          onSavePreset={handleSavePreset}
-          onDeletePreset={handleDeletePreset}
-          onMovePreset={handleMovePreset}
-        />
+        {aiEnabled && (
+          <>
+            <SettingsGroup
+              icon={Wand2}
+              title={t('promptPreset.title')}
+              bare
+              // 「新建」原来是列表末尾的一张卡，用户 2026-12 说应该是标题上的按钮，和「新建服务」一个样
+              action={editingPreset ? undefined : (
+                <Button variant="outline" size="xs" className="shrink-0" onClick={handleNewPreset}>
+                  <Plus className="h-3.5 w-3.5" aria-hidden />
+                  {t('promptPreset.newPreset')}
+                </Button>
+              )}
+            >
+              <PromptPresetSection
+                presets={presets}
+                activePresetId={activePresetId}
+                editingPreset={editingPreset}
+                presetShortcuts={presetShortcuts}
+                editingShortcut={editingShortcut}
+                promptLanguage={promptLanguage}
+                validateShortcut={validatePresetShortcut}
+                onSelectPreset={handleSelectPreset}
+                onStartEditing={handleStartEditing}
+                onEditingPresetChange={setEditingPreset}
+                onEditingShortcutChange={setEditingShortcut}
+                onCancelEditing={handleCancelEditing}
+                onSavePreset={handleSavePreset}
+                onDeletePreset={handleDeletePreset}
+                onMovePreset={handleMovePreset}
+              />
 
-        <AppPromptRulesSection
-          presets={presets}
-          rules={appPromptRules}
-          onSaveRule={handleSaveAppRule}
-          onToggleRule={handleToggleAppRule}
-          onMoveRule={handleMoveAppRule}
-          onResetRule={handleResetAppRule}
-          onCreateRule={handleCreateAppRule}
-          onDeleteRule={handleDeleteAppRule}
-        />
+            </SettingsGroup>
+
+            {/* 「应用规则」原来单独一组「按应用切换」，组里只有它一行，标题和这一行说的是同一件事。
+                挪进「高级」的第一行（用户 2026-12-20 同意）。 */}
+            <SettingsCollapsibleGroup icon={SlidersHorizontal} title={t('aiPage.advanced')} summary={t('aiPage.advancedSummary')}>
+              <AppPromptRulesSection
+                presets={presets}
+                rules={appPromptRules}
+                onSaveRule={handleSaveAppRule}
+                onToggleRule={handleToggleAppRule}
+                onMoveRule={handleMoveAppRule}
+                onResetRule={handleResetAppRule}
+                onCreateRule={handleCreateAppRule}
+                onDeleteRule={handleDeleteAppRule}
+              />
+              <ContextAwareSection />
+              <HotwordPromptInjectToggle />
+              <AiMinDurationRow />
+            </SettingsCollapsibleGroup>
+          </>
+        )}
       </div>
     </div>
   )
