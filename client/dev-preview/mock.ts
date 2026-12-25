@@ -1,7 +1,7 @@
 // 开发用预览的假 Tauri IPC：让真实页面能在普通浏览器里渲染出来，供改界面时截图对比。
 // 只在 dev-preview/index.html 里加载，不进打包（vite.config.ts 的 build input 里没有它）。
 // 地址参数：?theme=light|dark|claude  ?lang=zh-CN|en  ?empty（空数据）  ?aioff  ?mode=local|cloud_api|server  ?igpu
-//   ?showcase（README 配图用的演示数据，见 showcase.ts）
+//   ?showcase（README 配图用的演示数据，见 showcase.ts）  ?captions（打开流式实时字幕，官网演示用）
 import { applyShowcase } from './showcase'
 
 const params = new URLSearchParams(location.search)
@@ -23,9 +23,13 @@ const store: Record<string, unknown> = {
   directInsertApps: params.has('empty') ? [] : ['Quark.exe', 'Doubao.exe'],
 }
 store.aiEnabled = !params.has('aioff')
+// empty：全新安装，一份 AI 服务都没配
+if (params.has('empty')) { store['cloudAi.profiles'] = []; store['cloudAi.activeProfileId'] = '' }
 store.theme = params.get('theme') || 'light'
 if (params.get('lang')) store['ui.language'] = params.get('lang')
 if (!params.has('welcome')) store.onboardingVersion = '1'
+// whatsnew：像从旧版升级上来的，弹出「新功能」卡片
+if (params.has('whatsnew')) { store.onboardingVersion = '0.2.8'; store.whatsNewSeenVersion = '' }
 if (params.get('mode')) store.workMode = params.get('mode')
 store['localAsr.modelId'] = params.get('model') || 'sensevoice-small-gguf'
 
@@ -60,11 +64,16 @@ const MOCK: Record<string, unknown> = {
     devices: [{ kind: 'gpu', name: 'NVIDIA GeForce RTX 4060', memory_mb: 8192, id: 'pci:1', index: 1, is_gpu: true }],
     current_backend: 'vulkan', current_device: 'NVIDIA GeForce RTX 4060', loading_model: null, native_version: '1', process_memory_mb: 400,
   },
+  recording_usage: { files: 128, bytes: 412e6 },
+  clear_recordings: { files: 120, bytes: 380e6 },
   get_models_dir: { current: 'C:/Users/me/AppData/Local/com.sayit.app/models', default_dir: 'C:/Users/me/AppData/Local/com.sayit.app/models', is_custom: false },
 }
 if (params.has('showcase')) applyShowcase(store, MOCK, params.get('lang') || 'zh-CN', params.get('mode'))
+if (params.has('captions')) store.streamingDisplayEnabled = true
 
 const PREVIEW_WRITTEN_PRESET = `名称：会议纪要
+摘要：整理成分条的会议纪要，待办单独列出
+图标：meeting
 
 你是会议纪要整理助手。输入是一段语音识别的原始转写，请把它整理成条理清楚的会议纪要。
 

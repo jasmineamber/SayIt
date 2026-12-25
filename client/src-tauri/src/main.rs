@@ -723,6 +723,11 @@ fn main() {
         .manage(context_detector)
         .manage(app_blacklist)
         .manage(commands::update_notification::UpdateNotificationState::default())
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                commands::native_capture::close_all_for_page_reload();
+            }
+        })
         .setup(move |app| {
             // macOS：登录时要不要启动只由「登录时自动启动」决定，不让系统的「重新登录时重新打开窗口」
             // 把 SayIt 当普通应用不带参数地拉起来（那样主窗口会在登录后弹出来，见 appkit.rs）。
@@ -921,11 +926,18 @@ fn main() {
             commands::audio::read_audio_file,
             commands::audio::audio_file_exists,
             commands::audio::delete_audio_file,
+            commands::audio::recording_usage,
+            commands::audio::clear_recordings,
             // Audio output mute (录音期间静音系统输出，防回采)
             commands::audio_mute::mute_system_output,
             commands::audio_mute::restore_system_output,
             commands::audio_mute::get_mic_mute_state,
             commands::audio_mute::list_capture_endpoints,
+            // macOS 原生录音（WKWebView 隐藏时 getUserMedia 会被挂起，见 native_capture.rs）
+            commands::native_capture::native_capture_list_devices,
+            commands::native_capture::native_capture_start,
+            commands::native_capture::native_capture_stop,
+            commands::native_capture::native_capture_ack,
             // Permissions（macOS 的辅助功能 / 麦克风授权状态与引导）
             commands::permissions::get_platform_permissions,
             commands::permissions::request_accessibility_permission,
@@ -946,6 +958,7 @@ fn main() {
             app_blacklist::is_voice_input_activation_blocked,
             // Export
             commands::export::save_text_export,
+            commands::export::save_image_export,
             commands::export::save_export_bundle,
             commands::export::save_full_export,
             // Backup / Restore (配置与全部数据的导入导出)
@@ -1027,6 +1040,10 @@ fn main() {
             models::local_asr::local_transcribe,
             models::local_asr::local_transcribe_raw,
             models::local_asr::preload_local_model,
+            models::local_stream::local_stream_open,
+            models::local_stream::local_stream_feed,
+            models::local_stream::local_stream_finish,
+            models::local_stream::local_stream_cancel,
             models::local_asr::unload_local_model,
             models::local_asr::set_local_model_idle_unload,
             models::local_asr::legacy_models_reclaimed_bytes,

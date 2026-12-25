@@ -39,6 +39,7 @@ import {
   type AskSearchMode,
 } from '@/services/voiceActions/settings'
 import { checkVoiceActionShortcut } from '@/services/voiceActions/shortcutConflicts'
+import { useAiFollowsServer } from './useAiFollowsServer'
 import { describeProviderError } from '@/lib/errorMessages'
 import { loadAiProfiles } from './aiProfileStore'
 import { isProfileComplete, profileSubtitle, profileTitle, type AiProfile } from './aiProviderCatalog'
@@ -351,6 +352,7 @@ export default function VoiceActionsSection() {
   // 读回之前开关不显示、不带过渡，免得「默认值 → 已保存值」动一下（pitfalls 11）
   const [animate, setAnimate] = useState(false)
   const { profiles, activeId } = useAiProfiles()
+  const translateFollowsServer = useAiFollowsServer()
   const [searchKeyDraft, setSearchKeyDraft] = useState('')
   const [searchTest, setSearchTest] = useState<{ state: 'running' } | { state: 'ok'; count: number } | { state: 'error'; message: string } | null>(null)
   const searchTestRun = useRef(0)
@@ -433,11 +435,12 @@ export default function VoiceActionsSection() {
       {/* ── 语音翻译 ──
           和上面两行同一个形态（左边名称和说明，右边快捷键），右边对齐。没有单独的开关：
           设了快捷键就是开启，下面出现折叠着的设置；清空快捷键就关闭、整块消失。
-          按法和语音输入一样：单键 / 鼠标键可以短按开关、也可以按住说；组合键只能短按（没有松开事件）。 */}
+          按法和语音输入一样：单键 / 鼠标键 / Ctrl + Win 可以短按开关、也可以按住说；别的组合键只能短按（没有松开事件）。 */}
       <ComboShortcutInput
         layout="row"
         value={settings.translateShortcut}
         validate={(value) => checkVoiceActionShortcut(value, 'translate')}
+        allowCtrlWin
         onChange={(value) => {
           update({ translateShortcut: value })
           void persist(k.translateShortcut, value, { shortcuts: true })
@@ -445,13 +448,14 @@ export default function VoiceActionsSection() {
         label={t('voiceActions.translate.title')}
         description={t('voiceActions.translate.desc')}
       >
-        {settings.translateShortcut && noUsableAi && (
+        {/* 服务器会做翻译时，本机没有 AI 服务也能用，不提示 */}
+        {settings.translateShortcut && noUsableAi && !translateFollowsServer && (
           <Feedback tone="warning" message={t('voiceActions.noAi')} />
         )}
         {settings.translateShortcut && (
           <ActionDetails
             id="voice-translate-details"
-            summary={`${languageName(settings.translateTarget, locale)} · ${profileLabel(settings.translateProfile, t('voiceActions.model.followCurrent'))}`}
+            summary={`${languageName(settings.translateTarget, locale)} · ${profileLabel(settings.translateProfile, t(translateFollowsServer ? 'voiceActions.model.followServer' : 'voiceActions.model.followCurrent'))}`}
             attention={isMissingProfile(settings.translateProfile)}
           >
             <SettingRow labelId="voice-translate-target" label={t('voiceActions.translate.target')} description={t('voiceActions.translate.targetDesc')}>
@@ -472,8 +476,8 @@ export default function VoiceActionsSection() {
               id="voice-translate-model"
               value={settings.translateProfile}
               profiles={profiles}
-              defaultLabel={t('voiceActions.model.followCurrent')}
-              description={t('voiceActions.model.desc')}
+              defaultLabel={t(translateFollowsServer ? 'voiceActions.model.followServer' : 'voiceActions.model.followCurrent')}
+              description={t(translateFollowsServer ? 'voiceActions.model.descServer' : 'voiceActions.model.desc')}
               onChange={(value) => {
                 update({ translateProfile: value })
                 void persist(k.translateProfile, value)
@@ -493,11 +497,12 @@ export default function VoiceActionsSection() {
       {/* ── 随便问 ──
           和上面两行同一个形态（左边名称和说明，右边快捷键），右边对齐。没有单独的开关：
           设了快捷键就是开启，下面出现折叠着的设置；清空快捷键就关闭、整块消失。
-          按法和语音输入一样：单键 / 鼠标键可以短按开关、也可以按住说；组合键只能短按（没有松开事件）。 */}
+          按法和语音输入一样：单键 / 鼠标键 / Ctrl + Win 可以短按开关、也可以按住说；别的组合键只能短按（没有松开事件）。 */}
       <ComboShortcutInput
         layout="row"
         value={settings.askShortcut}
         validate={(value) => checkVoiceActionShortcut(value, 'ask')}
+        allowCtrlWin
         onChange={(value) => {
           update({ askShortcut: value })
           void persist(k.askShortcut, value, { shortcuts: true })

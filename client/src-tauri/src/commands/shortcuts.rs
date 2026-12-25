@@ -65,7 +65,8 @@ pub fn register_all_global_shortcuts(app: &AppHandle, storage: &Storage) {
     // 免提组合键
     let hf_val = storage.get("shortcutHandsFree", None);
     let hf_key = hf_val.as_str().unwrap_or(crate::defaults::SHORTCUT_HANDS_FREE).to_string();
-    let hf_is_combo = !hf_key.is_empty() && hf_key.contains('+');
+    // Ctrl + Win 没有主键，系统快捷键注册不了，由底层钩子处理
+    let hf_is_combo = hf_key.contains('+') && !crate::keyboard::is_ctrl_win_setting(&hf_key);
     #[cfg(target_os = "macos")]
     let via_tap = hf_is_combo
         && route_to_event_tap(&mut tap_combos, &hf_key, crate::keyboard::TapComboAction::HandsFree);
@@ -120,7 +121,8 @@ pub fn register_all_global_shortcuts(app: &AppHandle, storage: &Storage) {
     // 语音翻译 / 随便问：设了组合键就是开启，没设就是关闭，没有单独的开关。
     for (shortcut_key, event) in VOICE_ACTION_SHORTCUTS {
         let accel = match storage.get(shortcut_key, None).as_str() {
-            Some(s) if !s.is_empty() && s.contains('+') => s.to_string(),
+            // Ctrl + Win 由底层钩子处理（keyboard::chord_owner）
+            Some(s) if s.contains('+') && !crate::keyboard::is_ctrl_win_setting(s) => s.to_string(),
             _ => continue,
         };
         #[cfg(target_os = "macos")]

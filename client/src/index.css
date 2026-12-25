@@ -542,6 +542,18 @@
   }
 }
 
+/* 实时字幕框出现：从胶囊上方轻轻浮起来。消失走 Overlay.tsx 里的 opacity 过渡 */
+@keyframes overlay-caption-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.overlay-caption-enter {
+  animation: overlay-caption-enter 180ms ease-out;
+}
+
 /* 流式字幕的文字光标：只改透明度、不缩放不移动，柔和的打字机竖线 */
 @keyframes caret-blink {
 
@@ -735,4 +747,155 @@
   height: 16px;
   border-width: 2px;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+/*
+ * 润色模式 / 模板的图标底色和图形色（components/ui/preset-icon.tsx）。
+ * 这是界面里唯一成片的彩色，所以底色压得很淡；深色主题反过来，底色暗、图形亮。
+ */
+.preset-icon {
+  background-color: var(--preset-icon-bg);
+  color: var(--preset-icon-fg);
+}
+
+.preset-icon[data-tone="blue"] {
+  --preset-icon-bg: hsl(212 60% 96.5%);
+  --preset-icon-fg: hsl(212 62% 53%);
+}
+
+.dark .preset-icon[data-tone="blue"] {
+  --preset-icon-bg: hsl(212 24% 19%);
+  --preset-icon-fg: hsl(212 46% 69%);
+}
+
+.preset-icon[data-tone="violet"] {
+  --preset-icon-bg: hsl(256 46% 96.5%);
+  --preset-icon-fg: hsl(256 46% 62%);
+}
+
+.dark .preset-icon[data-tone="violet"] {
+  --preset-icon-bg: hsl(256 17% 19%);
+  --preset-icon-fg: hsl(256 34% 69%);
+}
+
+.preset-icon[data-tone="teal"] {
+  --preset-icon-bg: hsl(176 44% 96.5%);
+  --preset-icon-fg: hsl(176 44% 40%);
+}
+
+.dark .preset-icon[data-tone="teal"] {
+  --preset-icon-bg: hsl(176 17% 19%);
+  --preset-icon-fg: hsl(176 33% 69%);
+}
+
+.preset-icon[data-tone="green"] {
+  --preset-icon-bg: hsl(148 36% 96.5%);
+  --preset-icon-fg: hsl(148 36% 44%);
+}
+
+.dark .preset-icon[data-tone="green"] {
+  --preset-icon-bg: hsl(148 14% 19%);
+  --preset-icon-fg: hsl(148 27% 69%);
+}
+
+.preset-icon[data-tone="amber"] {
+  --preset-icon-bg: hsl(37 60% 96.5%);
+  --preset-icon-fg: hsl(37 62% 48%);
+}
+
+.dark .preset-icon[data-tone="amber"] {
+  --preset-icon-bg: hsl(37 24% 19%);
+  --preset-icon-fg: hsl(37 46% 69%);
+}
+
+.preset-icon[data-tone="orange"] {
+  --preset-icon-bg: hsl(19 60% 96.5%);
+  --preset-icon-fg: hsl(19 60% 57%);
+}
+
+.dark .preset-icon[data-tone="orange"] {
+  --preset-icon-bg: hsl(19 23% 19%);
+  --preset-icon-fg: hsl(19 45% 69%);
+}
+
+.preset-icon[data-tone="pink"] {
+  --preset-icon-bg: hsl(338 48% 96.5%);
+  --preset-icon-fg: hsl(338 48% 60%);
+}
+
+.dark .preset-icon[data-tone="pink"] {
+  --preset-icon-bg: hsl(338 18% 19%);
+  --preset-icon-fg: hsl(338 36% 69%);
+}
+
+.preset-icon[data-tone="slate"] {
+  --preset-icon-bg: hsl(215 15% 96.5%);
+  --preset-icon-fg: hsl(215 15% 47%);
+}
+
+.dark .preset-icon[data-tone="slate"] {
+  --preset-icon-bg: hsl(215 6% 19%);
+  --preset-icon-fg: hsl(215 11% 69%);
+}
+
+/* 「新功能」卡片里的演示（features/whatsNew） */
+@keyframes whats-new-pan {
+  0%,
+  18% {
+    transform: translateY(0);
+  }
+
+  82%,
+  100% {
+    transform: translateY(-58%);
+  }
+}
+
+.whats-new-swap {
+  animation: fade-in 260ms ease-out both;
+}
+
+.whats-new-pan {
+  animation: whats-new-pan 9s ease-in-out infinite alternate;
+}
+
+@keyframes whats-new-pan-long {
+  0%,
+  6% {
+    transform: translateY(0);
+  }
+
+  94%,
+  100% {
+    transform: translateY(calc(-100% + 256px));
+  }
+}
+
+.whats-new-pan-long {
+  animation: whats-new-pan-long 18s ease-in-out infinite alternate;
+}
+
+@keyframes whats-new-tap {
+  from {
+    opacity: 1;
+    transform: scale(0.3);
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(1.4);
+  }
+}
+
+.whats-new-tap {
+  animation: whats-new-tap 450ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .whats-new-swap,
+  .whats-new-tap,
+  .whats-new-pan-long,
+  .whats-new-pan {
+    animation: none;
+  }
 }
